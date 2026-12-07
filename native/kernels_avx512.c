@@ -74,21 +74,26 @@ G4_INLINE __m512 fast_exp_neg_avx512(__m512 t) {
 
 static void quantize_q8_K_avx512(const float* G4_RESTRICT x, g4_block_q8_K* G4_RESTRICT y, int k) {
     const int nb = k / QK_K;
-    const __m512i abs_mask = _mm512_set1_epi32(0x7FFFFFFF);
     const __m512i vmin = _mm512_set1_epi32(-127);
     const __m512i vmax = _mm512_set1_epi32(127);
 
     for (int i = 0; i < nb; ++i) {
-        __m512 ma0 = _mm512_setzero_ps();
-        __m512 ma1 = _mm512_setzero_ps();
+        __m512 vmax0 = _mm512_setzero_ps();
+        __m512 vmax1 = _mm512_setzero_ps();
+        __m512 vmin0 = _mm512_setzero_ps();
+        __m512 vmin1 = _mm512_setzero_ps();
         for (int j = 0; j < QK_K; j += 32) {
-            __m512 v0 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(x + j)),      abs_mask));
-            __m512 v1 = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(_mm512_loadu_ps(x + j + 16)), abs_mask));
-            ma0 = _mm512_max_ps(ma0, v0);
-            ma1 = _mm512_max_ps(ma1, v1);
+            __m512 v0 = _mm512_loadu_ps(x + j);
+            __m512 v1 = _mm512_loadu_ps(x + j + 16);
+            vmax0 = _mm512_max_ps(vmax0, v0);
+            vmax1 = _mm512_max_ps(vmax1, v1);
+            vmin0 = _mm512_min_ps(vmin0, v0);
+            vmin1 = _mm512_min_ps(vmin1, v1);
         }
-        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(ma0, ma1));
-        if (amax == 0.0f) {
+        const float max_pos = _mm512_reduce_max_ps(_mm512_max_ps(vmax0, vmax1));
+        const float min_neg = _mm512_reduce_min_ps(_mm512_min_ps(vmin0, vmin1));
+        const float maxv = (max_pos >= -min_neg) ? max_pos : min_neg;
+        if (maxv == 0.0f) {
             y[i].d = 0.0f;
             memset(y[i].qs, 0, QK_K);
             memset(y[i].bsums, 0, sizeof(y[i].bsums));
@@ -96,9 +101,8 @@ static void quantize_q8_K_avx512(const float* G4_RESTRICT x, g4_block_q8_K* G4_R
             continue;
         }
 
-        const float d = amax / 127.0f;
-        const float iscale = 127.0f / amax;
-        y[i].d = d;
+        const float iscale = -127.0f / maxv;
+        y[i].d = 1.0f / iscale;
         const __m512 vis = _mm512_set1_ps(iscale);
 
         for (int j = 0; j < 16; ++j) {

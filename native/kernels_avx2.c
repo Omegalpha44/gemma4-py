@@ -100,7 +100,6 @@ G4_INLINE __m128i get_scale_shuffle_q6k_avx2(int i) {
 
 static void quantize_q8_K_avx2(const float* G4_RESTRICT x, g4_block_q8_K* G4_RESTRICT y, int k) {
     const int nb = k / QK_K;
-    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
     const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     const __m256i ones8 = _mm256_set1_epi8(1);
     const __m256i ones16 = _mm256_set1_epi16(1);
@@ -110,17 +109,30 @@ static void quantize_q8_K_avx2(const float* G4_RESTRICT x, g4_block_q8_K* G4_RES
     for (int i = 0; i < nb; ++i) {
         __m256 vmax0 = _mm256_setzero_ps();
         __m256 vmax1 = _mm256_setzero_ps();
+        __m256 vmin0 = _mm256_setzero_ps();
+        __m256 vmin1 = _mm256_setzero_ps();
         for (int j = 0; j < QK_K; j += 16) {
-            vmax0 = _mm256_max_ps(vmax0, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(x + j)));
-            vmax1 = _mm256_max_ps(vmax1, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(x + j + 8)));
+            __m256 v0 = _mm256_loadu_ps(x + j);
+            __m256 v1 = _mm256_loadu_ps(x + j + 8);
+            vmax0 = _mm256_max_ps(vmax0, v0);
+            vmax1 = _mm256_max_ps(vmax1, v1);
+            vmin0 = _mm256_min_ps(vmin0, v0);
+            vmin1 = _mm256_min_ps(vmin1, v1);
         }
         vmax0 = _mm256_max_ps(vmax0, vmax1);
         __m128 m4 = _mm_max_ps(_mm256_extractf128_ps(vmax0, 1), _mm256_castps256_ps128(vmax0));
         m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
         m4 = _mm_max_ss(m4, _mm_movehdup_ps(m4));
-        const float amax = _mm_cvtss_f32(m4);
+        const float max_pos = _mm_cvtss_f32(m4);
 
-        if (amax == 0.0f) {
+        vmin0 = _mm256_min_ps(vmin0, vmin1);
+        __m128 n4 = _mm_min_ps(_mm256_extractf128_ps(vmin0, 1), _mm256_castps256_ps128(vmin0));
+        n4 = _mm_min_ps(n4, _mm_movehl_ps(n4, n4));
+        n4 = _mm_min_ss(n4, _mm_movehdup_ps(n4));
+        const float min_neg = _mm_cvtss_f32(n4);
+
+        const float maxv = (max_pos >= -min_neg) ? max_pos : min_neg;
+        if (maxv == 0.0f) {
             y[i].d = 0.0f;
             memset(y[i].qs, 0, QK_K);
             memset(y[i].bsums, 0, sizeof(y[i].bsums));
@@ -128,9 +140,8 @@ static void quantize_q8_K_avx2(const float* G4_RESTRICT x, g4_block_q8_K* G4_RES
             continue;
         }
 
-        const float d = amax / 127.0f;
-        const float iscale = 127.0f / amax;
-        y[i].d = d;
+        const float iscale = -127.0f / maxv;
+        y[i].d = 1.0f / iscale;
         const __m256 vis = _mm256_set1_ps(iscale);
 
         for (int j = 0; j < QK_K; j += 32) {

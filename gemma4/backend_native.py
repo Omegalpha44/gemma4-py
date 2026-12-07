@@ -76,7 +76,7 @@ class _ModelDesc(ctypes.Structure):
         ("rope_freq_base_swa", ctypes.c_float),
         ("rope_freq_scale", ctypes.c_float),
         ("final_logit_softcapping", ctypes.c_float),
-        ("_pad", ctypes.c_int32),
+        ("ple_exact", ctypes.c_int32),
         ("token_embd", _TensorDesc),
         ("output_norm", _TensorDesc),
         ("output_weight", _TensorDesc),
@@ -200,6 +200,7 @@ class NativeBackend:
         max_ctx: int = 2048,
         n_threads: Optional[int] = None,
         lib_path: Optional[str | os.PathLike[str]] = None,
+        ple_exact: bool = False,
     ) -> None:
         resolved = find_native_library(lib_path)
         if resolved is None:
@@ -213,6 +214,7 @@ class NativeBackend:
         self._config = config
         self._max_ctx = int(max_ctx)
         self._n_threads = int(n_threads) if n_threads and n_threads > 0 else _default_thread_count()
+        self._ple_exact = bool(ple_exact)
         self._caps = self._dll.gemma4_cpu_caps().decode("utf-8", errors="replace")
         self._ctx: Optional[int] = None
         self._logits_buf = (ctypes.c_float * config.n_vocab)()
@@ -264,7 +266,7 @@ class NativeBackend:
             rope_freq_base_swa=config.rope_freq_base_swa,
             rope_freq_scale=config.rope_freq_scale,
             final_logit_softcapping=config.final_logit_softcapping,
-            _pad=0,
+            ple_exact=1 if self._ple_exact else 0,
             token_embd=_tensor_desc(gguf, "token_embd.weight"),
             output_norm=_tensor_desc(gguf, "output_norm.weight"),
             output_weight=_tensor_desc(gguf, "output.weight"),
@@ -299,6 +301,10 @@ class NativeBackend:
     @property
     def n_threads(self) -> int:
         return self._n_threads
+
+    @property
+    def ple_exact(self) -> bool:
+        return self._ple_exact
 
     def reset_kv(self) -> None:
         if self._ctx:

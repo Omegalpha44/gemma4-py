@@ -11,13 +11,27 @@ New-Item -ItemType Directory -Force -Path $OutDir   | Out-Null
 
 # Locate MSVC installation via vswhere.exe (supports VS 2022 / VS 2026 / BuildTools)
 $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-if (-not (Test-Path $vswhere)) {
-    throw "vswhere.exe not found at $vswhere. Please install Visual Studio Build Tools with C++ x64 toolset."
+$vsPath = $null
+if (Test-Path $vswhere) {
+    $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 }
-
-$vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (-not $vsPath) {
-    throw "No Visual Studio C++ x64 toolset found via vswhere."
+    $candidates = @(
+        "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools",
+        "C:\Program Files\Microsoft Visual Studio\2022\BuildTools",
+        "C:\Program Files\Microsoft Visual Studio\2022\Community",
+        "C:\Program Files\Microsoft Visual Studio\2022\Professional",
+        "C:\Program Files\Microsoft Visual Studio\2022\Enterprise"
+    )
+    foreach ($c in $candidates) {
+        if (Test-Path (Join-Path $c "VC\Auxiliary\Build\vcvars64.bat")) {
+            $vsPath = $c
+            break
+        }
+    }
+}
+if (-not $vsPath) {
+    throw "No Visual Studio C++ x64 toolset found via vswhere or standard paths."
 }
 
 $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"

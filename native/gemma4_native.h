@@ -89,7 +89,7 @@ typedef struct gemma4_model_desc {
     float   rope_freq_base_swa;
     float   rope_freq_scale;       /* 1.0f if <= 0 */
     float   final_logit_softcapping; /* 0.0f if disabled */
-    int32_t _pad;
+    int32_t ple_exact;               /* 0 = fast Q8_0 PLE compression, 1 = exact F32/BF16 PLE */
 
     gemma4_tensor_desc token_embd;
     gemma4_tensor_desc output_norm;

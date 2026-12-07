@@ -1318,8 +1318,23 @@ GEMMA4_API gemma4_ctx* gemma4_create(
         goto fail;
     }
 
-    /* Compress uncompressed F32/BF16/F16 PLE weights to Q8_0 in parallel (~137.6 MB -> 43.8 MB) */
-    g4_compress_ple_weights_q8_0(ctx);
+    /* Compress uncompressed F32/BF16/F16 PLE weights to Q8_0 in parallel (~137.6 MB -> 43.8 MB)
+     * unless exact F32/BF16 PLE mode is requested via desc->ple_exact or GEMMA4_PLE_EXACT=1. */
+    {
+        int env_exact = 0;
+#if defined(_WIN32) || defined(_WIN64)
+        char env_buf[16];
+        DWORD env_len = GetEnvironmentVariableA("GEMMA4_PLE_EXACT", env_buf, (DWORD)sizeof(env_buf));
+        if (env_len == 1 && env_buf[0] == '1') env_exact = 1;
+#else
+        const char* env_ple_exact = getenv("GEMMA4_PLE_EXACT");
+        if (env_ple_exact && strcmp(env_ple_exact, "1") == 0) env_exact = 1;
+#endif
+        int ple_exact = (desc->ple_exact != 0) || env_exact;
+        if (!ple_exact) {
+            g4_compress_ple_weights_q8_0(ctx);
+        }
+    }
 
     return ctx;
 
