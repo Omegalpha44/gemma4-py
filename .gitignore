@@ -1,0 +1,31 @@
+# Benchmark / reference artifacts (not part of the standalone deliverable)
+.bench/
+*.gguf
+*.bin
+*.pt
+*.safetensors
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Native build intermediates (keep prebuilt gemma4/bin/gemma4_native.dll if desired, ignore obj/pdb/exp/lib)
+native/build/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.o
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+dist/
