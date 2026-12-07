@@ -19,6 +19,11 @@
   - Dynamic atomic work-stealing row chunking automatically balances heterogeneous **Intel P-cores + E-cores** without stalling on slower E-cores.
 - **Drop-in OpenAI + `llama-server` + Ollama Server** (`python -m gemma4 serve`):
   - Serves OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/models`), `llama.cpp` (`/completion`, `/health`, `/props`, `/tokenize`, `/detokenize`), and Ollama (`GET /`, `/api/tags`, `/api/ps`, `/api/show`, `/api/generate`, `/api/chat` NDJSON) simultaneously on one port — in pure Python stdlib!
+  - **JSON Schema Constrained Decoding** (`gemma4/structured.py`): 100% stdlib token-level logit masking supporting `response_format` (`json_object` / `json_schema`), Ollama `format`, `llama-server` `json_schema`, and CLI `--json` / `--json-schema` — guaranteeing 100% schema-valid JSON for structured tool calling (`anyOf`/`oneOf`, `$ref`/`$defs`, enums, required fields, nested objects/arrays).
+  - **Multi-turn KV Prefix Caching**: SWA-safe automatic KV prefix reuse across chat turns.
+  - **Server Hardening & Auth**: Optional `--api-key` (`GEMMA4_API_KEY`, constant-time Bearer / `X-API-Key` check), `--max-body-mb` payload limit (`413`), and socket timeouts.
+  - **Exact vs Fast PLE Mode**: Fast `Q8_0` PLE compression by default (`41+ tok/s`), or `--ple-exact` / `GEMMA4_PLE_EXACT=1` to keep untouched `F32`/`BF16` PLE weights (`< 2.1e-6` parity vs pure-Python reference, ~39.4 tok/s).
+- **License**: Apache License 2.0 ([LICENSE](LICENSE)).
 
 ---
 
@@ -60,31 +65,59 @@ python run_gemma4.py inspect path/to/gemma-4-E2B-it-Q4_K_M.gguf
 # Throughput benchmark (llama-bench style)
 python run_gemma4.py bench path/to/gemma-4-E2B-it-Q4_K_M.gguf -t 8
 
+# Single prompt with strict JSON Schema constrained decoding (tool calling)
+python run_gemma4.py run path/to/gemma-4-E2B-it-Q4_K_M.gguf --chat -p "Get weather in Paris in celsius" \
+  --json-schema '{"type":"object","properties":{"tool":{"const":"get_weather"},"city":{"type":"string"},"unit":{"enum":["celsius","fahrenheit"]}},"required":["tool","city","unit"],"additionalProperties":false}'
+
+# Exact bit-faithful F32/BF16 PLE mode (disables load-time Q8_0 PLE compression)
+python run_gemma4.py run path/to/gemma-4-E2B-it-Q4_K_M.gguf -p "Hello" --ple-exact
+
 # Force 100% pure-Python stdlib fallback (zero DLL)
 python run_gemma4.py run path/to/gemma-4-E2B-it-Q4_K_M.gguf -p "Hello" --backend pure
 ```
 
 ### 2. Unified OpenAI + `llama-server` + Ollama Server
-Start one server on port `11434` (default Ollama port) and connect **any** OpenAI, `llama.cpp`, or Ollama client:
+Start one server on port `11434` (default Ollama port) and connect **any** OpenAI, `llama.cpp`, or Ollama client (add `--api-key` or `GEMMA4_API_KEY` when binding beyond `127.0.0.1`):
 ```bash
-python run_gemma4.py serve path/to/gemma-4-E2B-it-Q4_K_M.gguf --host 127.0.0.1 --port 11434 --model-name gemma4:e2b
+python run_gemma4.py serve path/to/gemma-4-E2B-it-Q4_K_M.gguf --host 127.0.0.1 --port 11434 --model-name gemma4:e2b --api-key my-secret-key
 ```
 
-- **OpenAI Python SDK / Open WebUI / LangChain**:
+- **OpenAI Python SDK (with JSON Schema Structured Tool Calling)**:
   ```python
   from openai import OpenAI
-  client = OpenAI(base_url="http://127.0.0.1:11434/v1", api_key="not-needed")
+  client = OpenAI(base_url="http://127.0.0.1:11434/v1", api_key="my-secret-key")
   resp = client.chat.completions.create(
       model="gemma4:e2b",
-      messages=[{"role": "user", "content": "Explain KV sharing in one sentence."}],
+      messages=[{"role": "user", "content": "Call get_weather for Tokyo in celsius."}],
+      response_format={
+          "type": "json_schema",
+          "json_schema": {
+              "name": "tool_call",
+              "schema": {
+                  "type": "object",
+                  "properties": {
+                      "name": {"const": "get_weather"},
+                      "arguments": {
+                          "type": "object",
+                          "properties": {"city": {"type": "string"}, "unit": {"enum": ["celsius", "fahrenheit"]}},
+                          "required": ["city", "unit"],
+                          "additionalProperties": False,
+                      },
+                  },
+                  "required": ["name", "arguments"],
+                  "additionalProperties": False,
+              },
+          },
+      },
   )
   print(resp.choices[0].message.content)
   ```
-- **Ollama clients (`curl`, `ollama` SDK, `ChatOllama`, Open WebUI Ollama connector)**:
+- **Ollama clients (`curl`, `ollama` SDK, `ChatOllama`, Open WebUI Ollama connector — supports `format: "json"` or JSON Schema dict)**:
   ```bash
-  curl http://127.0.0.1:11434/api/chat -d '{
+  curl http://127.0.0.1:11434/api/chat -H "Authorization: Bearer my-secret-key" -d '{
     "model": "gemma4:e2b",
-    "messages": [{"role": "user", "content": "Bonjour !"}]
+    "messages": [{"role": "user", "content": "Bonjour !"}],
+    "format": "json"
   }'
   ```
 - **`llama-server` native clients**:
@@ -128,12 +161,17 @@ Unzip on the air-gapped Windows machine alongside your `.gguf` model and run `py
 
 ### Tests & Benchmarks
 ```bash
-# Pure stdlib unittest suite (19 tests)
+# Pure stdlib unittest suite (27 tests)
 python -m unittest discover -s tests -v
 
 # Side-by-side benchmark vs llama.cpp (when .bench/ is present)
 python bench/benchmark.py -t 8 -p 32,128 -n 64,128 -r 3
 ```
+
+---
+
+## License
+Licensed under the **Apache License 2.0** — see [LICENSE](LICENSE).
 
 ---
 
