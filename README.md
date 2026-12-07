@@ -155,8 +155,9 @@ Unzip on the air-gapped Windows machine alongside your `.gguf` model and run `py
 - Dynamic atomic work-stealing balances P-cores and E-cores automatically; for peak battery/thermal efficiency on 2P+8E laptops, try `-t 8` or `-t 10`.
 - You can manually override the ISA tier for diagnostics via `GEMMA4_ISA=SCALAR|AVX2|AVX2_VNNI|AVX512|AVX512_VNNI`.
 
-### Rebuild Native Library (Optional)
-- **Windows (MSVC Build Tools)**: `.\native\build_win.ps1` -> `gemma4/bin/gemma4_native.dll`
+### Rebuild Native Library (Reproducible Build)
+Full compiler flags, deterministic `/Brepro` build provenance, SHA-256 verification, and VEX/EVEX security audits are documented in **[`native/BUILD.md`](native/BUILD.md)** (and verified automatically in CI via [`.github/workflows/build-and-test.yml`](.github/workflows/build-and-test.yml)):
+- **Windows (MSVC Build Tools)**: `.\native\build_win.ps1` -> `gemma4/bin/gemma4_native.dll` (deterministic `/Brepro`, static CRT `/MT`, sole dependency `KERNEL32.dll`)
 - **Linux (GCC/Clang)**: `bash native/build_linux.sh` -> `gemma4/bin/libgemma4_native.so`
 
 ### Tests & Benchmarks

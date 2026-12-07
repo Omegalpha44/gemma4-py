@@ -1,0 +1,67 @@
+name: Build Native Library & Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  windows-build-and-test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build gemma4_native.dll from source (deterministic /Brepro)
+        shell: pwsh
+        run: |
+          .\native\build_win.ps1
+
+      - name: Verify KERNEL32.dll-only dependency and zero EVEX in kernels_avx2.obj
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = "$vsPath\VC\Auxiliary\Build\vcvars64.bat"
+          cmd.exe /c "call `"$vcvars`" >nul && dumpbin /nologo /dependents gemma4\bin\gemma4_native.dll > native\build\deps.txt && dumpbin /disasm native\build\kernels_avx2.obj > native\build\avx2_disasm.txt"
+          python -c "
+          import re
+          deps = re.findall(r'^\s+([A-Za-z0-9_.-]+\.dll)\s*$', open('native/build/deps.txt').read(), re.M)
+          print('DLL dependencies:', deps)
+          assert [d.upper() for d in deps] == ['KERNEL32.DLL'], f'Unexpected deps: {deps}'
+          txt = open('native/build/avx2_disasm.txt', errors='ignore').read()
+          insns = re.findall(r'^\s+[0-9A-F]+:\s+([0-9A-F]{2})\b.*$', txt, re.M)
+          evex = sum(1 for b in insns if b == '62')
+          zmm  = sum(1 for l in txt.splitlines() if 'zmm' in l.lower())
+          print(f'AVX2 TU audit: total={len(insns)} evex={evex} zmm={zmm}')
+          assert evex == 0 and zmm == 0, f'EVEX/ZMM leakage detected: evex={evex}, zmm={zmm}'
+          "
+
+      - name: Run zero-dependency unittest suite
+        run: python -m unittest discover -s tests -v
+
+      - name: Build and verify air-gap ZIP bundle (0 .exe, 0 third-party imports)
+        run: python scripts/build_airgap_bundle.py
+
+  linux-build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build libgemma4_native.so from source
+        run: bash native/build_linux.sh
+
+      - name: Run zero-dependency unittest suite
+        run: python3 -m unittest discover -s tests -v

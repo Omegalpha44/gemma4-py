@@ -41,13 +41,16 @@ if (-not (Test-Path $vcvars)) {
 
 Write-Host "[gemma4-native] Using MSVC at: $vsPath"
 
-# Build a temporary cmd script to invoke vcvars64 + cl + link cleanly
-$CommonFlags = "/nologo /c /O2 /Oi /Ot /fp:fast /MT /W3 /wd4996 /DGEMMA4_BUILDING_DLL /I`"$ScriptDir`""
+# Build a temporary cmd script to invoke vcvars64 + cl + link cleanly.
+# /Brepro ensures deterministic PE headers (zero random timestamps) for reproducible builds.
+$CommonFlags = "/nologo /c /O2 /Oi /Ot /fp:fast /MT /Brepro /W3 /wd4996 /DGEMMA4_BUILDING_DLL /I`"$ScriptDir`""
 
 $CmdLines = @(
     "@echo off",
     "call `"$vcvars`" >nul",
     "if errorlevel 1 exit /b 1",
+    "echo [TOOLCHAIN] Compiler version:",
+    "cl 2>&1 | findstr /R `"19\.`" || rem",
     "echo [1/5] Compiling gemma4_engine.c (baseline x64)...",
     "cl $CommonFlags /Fo`"$BuildDir\gemma4_engine.obj`" `"$ScriptDir\gemma4_engine.c`"",
     "if errorlevel 1 exit /b 1",
@@ -63,8 +66,8 @@ $CmdLines = @(
     "echo [5/5] Compiling kernels_avx512.c (/arch:AVX512)...",
     "cl $CommonFlags /arch:AVX512 /Fo`"$BuildDir\kernels_avx512.obj`" `"$ScriptDir\kernels_avx512.c`"",
     "if errorlevel 1 exit /b 1",
-    "echo [LINK] Linking $OutDll (static CRT /MT)...",
-    "link /nologo /DLL /OPT:REF /OPT:ICF /OUT:`"$OutDll`" /IMPLIB:`"$BuildDir\gemma4_native.lib`" `"$BuildDir\gemma4_engine.obj`" `"$BuildDir\gemma4_pool.obj`" `"$BuildDir\kernels_scalar.obj`" `"$BuildDir\kernels_avx2.obj`" `"$BuildDir\kernels_avx512.obj`" kernel32.lib",
+    "echo [LINK] Linking $OutDll (static CRT /MT, deterministic /Brepro)...",
+    "link /nologo /DLL /Brepro /NOCOFFGRPINFO /OPT:REF /OPT:ICF /OUT:`"$OutDll`" /IMPLIB:`"$BuildDir\gemma4_native.lib`" `"$BuildDir\gemma4_engine.obj`" `"$BuildDir\gemma4_pool.obj`" `"$BuildDir\kernels_scalar.obj`" `"$BuildDir\kernels_avx2.obj`" `"$BuildDir\kernels_avx512.obj`" kernel32.lib",
     "if errorlevel 1 exit /b 1",
     "echo [VERIFY] DLL dependencies:",
     "dumpbin /nologo /dependents `"$OutDll`""
@@ -78,4 +81,8 @@ if ($LASTEXITCODE -ne 0) {
     throw "Build failed with exit code $LASTEXITCODE"
 }
 
+$hash = (Get-FileHash -Path $OutDll -Algorithm SHA256).Hash.ToLower()
+$size = (Get-Item $OutDll).Length
+Write-Host "[VERIFY] Size:   $size bytes"
+Write-Host "[VERIFY] SHA256: $hash"
 Write-Host "[gemma4-native] SUCCESS: Built $OutDll"
