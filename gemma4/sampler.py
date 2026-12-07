@@ -13,7 +13,7 @@ import heapq
 import math
 import random
 from dataclasses import dataclass
-from typing import Optional, Sequence, Union
+from typing import Iterable, Optional, Sequence, Union
 
 LogitsLike = Union[Sequence[float], array.array, ctypes.Array]
 
@@ -125,10 +125,65 @@ class Sampler:
                 best_idx = i
         return best_idx
 
+    def _sample_greedy_allowed(
+        self,
+        seq: Union[list[float], array.array, tuple[float, ...]],
+        penalized_ids: set[int],
+        allowed_tokens: Union[set[int], frozenset[int], list[int], tuple[int, ...]],
+        n_vocab: int,
+    ) -> int:
+        penalty = self.params.repeat_penalty
+
+        # Fast path for large allowed sets (e.g. >8k tokens inside a free JSON string):
+        # C-speed max(seq) hits >99% of the time in ~0.5 ms.
+        if isinstance(allowed_tokens, (set, frozenset)) and len(allowed_tokens) > 8192:
+            if not penalized_ids or penalty > 1.0:
+                max_val = max(seq)
+                if not math.isnan(max_val):
+                    max_idx = seq.index(max_val)
+                    if max_idx in allowed_tokens and (
+                        not penalized_ids or max_idx not in penalized_ids
+                    ):
+                        return max_idx
+
+        best_idx = -1
+        best_val = -math.inf
+        first_valid = -1
+
+        if not penalized_ids:
+            for tid in allowed_tokens:
+                if 0 <= tid < n_vocab:
+                    if first_valid == -1:
+                        first_valid = tid
+                    val = seq[tid]
+                    if val > best_val:
+                        best_val = val
+                        best_idx = tid
+        else:
+            for tid in allowed_tokens:
+                if 0 <= tid < n_vocab:
+                    if first_valid == -1:
+                        first_valid = tid
+                    val = seq[tid]
+                    if math.isnan(val):
+                        continue
+                    if tid in penalized_ids:
+                        val = _penalize_logit(val, penalty)
+                    if val > best_val:
+                        best_val = val
+                        best_idx = tid
+
+        if best_idx != -1:
+            return best_idx
+        if first_valid != -1:
+            return first_valid
+        return self._sample_greedy(seq, penalized_ids)
+
     def sample(
         self,
         logits: LogitsLike,
         recent_tokens: Optional[Sequence[int]] = None,
+        allowed_tokens: Optional[Iterable[int]] = None,
     ) -> int:
         """Sample a single token ID from `logits`.
 
@@ -139,6 +194,9 @@ class Sampler:
                     or `ctypes` float array).
             recent_tokens: Optional history of recently generated/prompt token
                            IDs used when `repeat_penalty != 1.0`.
+            allowed_tokens: Optional non-empty iterable/set of allowed token IDs.
+                            When provided, only token IDs in `allowed_tokens`
+                            are considered in both greedy and stochastic paths.
 
         Returns:
             Selected token ID in `[0, len(logits))`.
@@ -151,42 +209,91 @@ class Sampler:
         penalized_ids = self._collect_penalized_tokens(recent_tokens, n_vocab)
         p = self.params
 
+        allowed_coll: Optional[Union[set[int], frozenset[int], list[int], tuple[int, ...]]] = None
+        if allowed_tokens is not None:
+            if isinstance(allowed_tokens, (set, frozenset, list, tuple)):
+                if allowed_tokens:
+                    allowed_coll = allowed_tokens
+            else:
+                materialized = list(allowed_tokens)
+                if materialized:
+                    allowed_coll = materialized
+
         # 1. Fast greedy path.
         if p.temperature <= 0.0:
+            if allowed_coll is not None:
+                return self._sample_greedy_allowed(seq, penalized_ids, allowed_coll, n_vocab)
             return self._sample_greedy(seq, penalized_ids)
 
-        # 2. Apply repeat penalty (on a copy so caller's buffer is never mutated).
-        work: Union[list[float], array.array, tuple[float, ...]]
-        if penalized_ids:
-            if isinstance(seq, array.array):
-                work_mut: Union[list[float], array.array] = array.array("f", seq)
-            else:
-                work_mut = list(seq)
-            penalty = p.repeat_penalty
-            for tid in penalized_ids:
-                work_mut[tid] = _penalize_logit(work_mut[tid], penalty)
-            work = work_mut
-        else:
-            work = seq
-
-        # 3. Top-k filtering (produces candidates sorted descending by logit).
+        # 2 & 3. Repeat penalty + top-k filtering.
         top_k = p.top_k
-        if 0 < top_k < n_vocab:
-            top_indices = heapq.nlargest(top_k, range(n_vocab), key=work.__getitem__)
-            candidates = [
-                (work[i], i) for i in top_indices if not math.isnan(work[i])
-            ]
-            if len(candidates) < top_k:
-                # A NaN in the first `top_k` entries can block heapq comparisons;
-                # re-run over finite/non-NaN indices only.
-                valid_indices = [i for i, v in enumerate(work) if not math.isnan(v)]
-                top_indices = heapq.nlargest(top_k, valid_indices, key=work.__getitem__)
-                candidates = [(work[i], i) for i in top_indices]
+        if allowed_coll is not None:
+            penalty = p.repeat_penalty
+            has_penalized = bool(penalized_ids)
+            if not has_penalized and 0 < top_k < len(allowed_coll):
+                valid_allowed = (
+                    allowed_coll
+                    if len(allowed_coll) <= n_vocab
+                    and all(0 <= t < n_vocab for t in allowed_coll)
+                    else [t for t in allowed_coll if 0 <= t < n_vocab]
+                )
+                if valid_allowed:
+                    top_indices = heapq.nlargest(top_k, valid_allowed, key=seq.__getitem__)
+                    candidates = [
+                        (seq[i], i) for i in top_indices if not math.isnan(seq[i])
+                    ]
+                    if len(candidates) < min(top_k, len(valid_allowed)):
+                        non_nan = [i for i in valid_allowed if not math.isnan(seq[i])]
+                        top_indices = heapq.nlargest(top_k, non_nan, key=seq.__getitem__)
+                        candidates = [(seq[i], i) for i in top_indices]
+                else:
+                    candidates = []
+            else:
+                candidates = []
+                for tid in allowed_coll:
+                    if 0 <= tid < n_vocab:
+                        val = seq[tid]
+                        if math.isnan(val):
+                            continue
+                        if has_penalized and tid in penalized_ids:
+                            val = _penalize_logit(val, penalty)
+                        candidates.append((val, tid))
+                if 0 < top_k < len(candidates):
+                    candidates = heapq.nlargest(top_k, candidates, key=lambda pair: pair[0])
+                else:
+                    candidates.sort(key=lambda pair: pair[0], reverse=True)
         else:
-            candidates = [
-                (v, i) for i, v in enumerate(work) if not math.isnan(v)
-            ]
-            candidates.sort(key=lambda pair: pair[0], reverse=True)
+            # 2. Apply repeat penalty (on a copy so caller's buffer is never mutated).
+            work: Union[list[float], array.array, tuple[float, ...]]
+            if penalized_ids:
+                if isinstance(seq, array.array):
+                    work_mut: Union[list[float], array.array] = array.array("f", seq)
+                else:
+                    work_mut = list(seq)
+                penalty = p.repeat_penalty
+                for tid in penalized_ids:
+                    work_mut[tid] = _penalize_logit(work_mut[tid], penalty)
+                work = work_mut
+            else:
+                work = seq
+
+            # 3. Top-k filtering (produces candidates sorted descending by logit).
+            if 0 < top_k < n_vocab:
+                top_indices = heapq.nlargest(top_k, range(n_vocab), key=work.__getitem__)
+                candidates = [
+                    (work[i], i) for i in top_indices if not math.isnan(work[i])
+                ]
+                if len(candidates) < top_k:
+                    # A NaN in the first `top_k` entries can block heapq comparisons;
+                    # re-run over finite/non-NaN indices only.
+                    valid_indices = [i for i, v in enumerate(work) if not math.isnan(v)]
+                    top_indices = heapq.nlargest(top_k, valid_indices, key=work.__getitem__)
+                    candidates = [(work[i], i) for i in top_indices]
+            else:
+                candidates = [
+                    (v, i) for i, v in enumerate(work) if not math.isnan(v)
+                ]
+                candidates.sort(key=lambda pair: pair[0], reverse=True)
 
         if not candidates:
             return 0
