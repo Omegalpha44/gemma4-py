@@ -114,6 +114,11 @@ def collect_bundle_files(
     if readme.is_file():
         items.append((readme, "README.md"))
 
+    # LICENSE if present
+    license_file = repo_root / "LICENSE"
+    if license_file.is_file():
+        items.append((license_file, "LICENSE"))
+
     # Optional native/ source code (strictly excluding compiled binaries/objects)
     if include_source:
         native_dir = repo_root / "native"

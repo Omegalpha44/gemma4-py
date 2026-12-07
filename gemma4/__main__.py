@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import json
 import os
 import statistics
 import sys
@@ -79,6 +80,21 @@ def _detect_native_isa() -> tuple[Optional[Path], str]:
         return lib_path, f"blocked/unusable ({exc}); pure-python fallback"
 
 
+def _load_json_schema_arg(spec: Optional[str]) -> Optional[dict]:
+    """Load a JSON Schema from a file path or inline JSON string."""
+    if not spec:
+        return None
+    p = Path(spec)
+    if p.is_file():
+        raw = p.read_text(encoding="utf-8")
+    else:
+        raw = spec
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("--json-schema must be a JSON object (schema dict)")
+    return parsed
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     sampling = SamplingParams(
         temperature=args.temp,
@@ -88,12 +104,14 @@ def _cmd_run(args: argparse.Namespace) -> int:
         repeat_penalty=args.repeat_penalty,
         seed=args.seed,
     )
+    json_schema = _load_json_schema_arg(args.json_schema)
 
     with Gemma4Model(
         args.model,
         backend=args.backend,
         max_ctx=args.ctx,
         n_threads=args.threads,
+        ple_exact=args.ple_exact,
     ) as model:
         use_chat = bool(args.chat or args.system is not None or args.think)
         if use_chat:
@@ -106,12 +124,16 @@ def _cmd_run(args: argparse.Namespace) -> int:
                 max_tokens=args.max_tokens,
                 sampling=sampling,
                 enable_thinking=args.think,
+                json_schema=json_schema,
+                json_mode=args.json_mode,
             )
         else:
             stream = model.stream_generate(
                 args.prompt,
                 max_tokens=args.max_tokens,
                 sampling=sampling,
+                json_schema=json_schema,
+                json_mode=args.json_mode,
             )
 
         last_char = ""
@@ -146,6 +168,7 @@ def _cmd_chat(args: argparse.Namespace) -> int:
         backend=args.backend,
         max_ctx=args.ctx,
         n_threads=args.threads,
+        ple_exact=args.ple_exact,
     ) as model:
         print(
             f"Ready: {model.config.name} | backend={model.backend_name} | "
@@ -230,6 +253,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         backend=args.backend,
         max_ctx=args.ctx,
         n_threads=args.threads,
+        ple_exact=args.ple_exact,
     ) as model:
         backend = model.backend
         is_native = isinstance(backend, NativeBackend)
@@ -414,6 +438,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         backend=args.backend,
         max_ctx=args.ctx,
         n_threads=args.threads,
+        ple_exact=args.ple_exact,
     ) as model:
         serve_model(
             model,
@@ -421,6 +446,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
             port=args.port,
             model_name=args.model_name,
             file_size=file_size,
+            api_key=args.api_key,
+            max_body_bytes=max(1, int(float(args.max_body_mb) * 1024 * 1024)),
         )
     return 0
 
@@ -452,6 +479,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--ctx", type=int, default=4096, help="Maximum context length (default: 4096).")
     p_run.add_argument("-t", "--threads", type=int, default=None, help="CPU thread count (default: auto).")
     p_run.add_argument("--backend", choices=("auto", "native", "pure"), default="auto", help="Inference backend (default: auto).")
+    p_run.add_argument("--ple-exact", action="store_true", dest="ple_exact", help="Keep PLE matrices in exact F32/BF16 instead of Q8_0 repacking.")
+    p_run.add_argument("--json", action="store_true", dest="json_mode", help="Constrain output to valid JSON.")
+    p_run.add_argument("--json-schema", type=str, default=None, dest="json_schema", help="JSON Schema (.json file path or inline JSON string) for constrained decoding.")
     p_run.add_argument("--chat", action="store_true", help="Format prompt with Gemma 4 chat template.")
     p_run.add_argument("--system", type=str, default=None, help="Optional system prompt (implies --chat).")
     p_run.add_argument("--think", action="store_true", help="Enable Gemma 4 thinking mode (implies --chat).")
@@ -473,6 +503,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_chat.add_argument("-n", "--max-tokens", type=int, default=512, dest="max_tokens", help="Max generated tokens per turn (default: 512).")
     p_chat.add_argument("--think", action="store_true", help="Enable Gemma 4 thinking mode.")
     p_chat.add_argument("--backend", choices=("auto", "native", "pure"), default="auto", help="Inference backend (default: auto).")
+    p_chat.add_argument("--ple-exact", action="store_true", dest="ple_exact", help="Keep PLE matrices in exact F32/BF16 instead of Q8_0 repacking.")
     p_chat.set_defaults(func=_cmd_chat)
 
     # bench
@@ -484,6 +515,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("-r", "--reps", type=int, default=3, help="Repetitions per test (default: 3).")
     p_bench.add_argument("--ctx", type=int, default=4096, help="Maximum context length (default: 4096).")
     p_bench.add_argument("--backend", choices=("auto", "native", "pure"), default="auto", help="Inference backend (default: auto).")
+    p_bench.add_argument("--ple-exact", action="store_true", dest="ple_exact", help="Keep PLE matrices in exact F32/BF16 instead of Q8_0 repacking.")
     p_bench.set_defaults(func=_cmd_bench)
 
     # inspect
@@ -514,6 +546,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--ctx", type=int, default=4096, help="Maximum context length (default: 4096).")
     p_serve.add_argument("-t", "--threads", type=int, default=None, help="CPU thread count (default: auto).")
     p_serve.add_argument("--backend", choices=("auto", "native", "pure"), default="auto", help="Inference backend (default: auto).")
+    p_serve.add_argument("--ple-exact", action="store_true", dest="ple_exact", help="Keep PLE matrices in exact F32/BF16 instead of Q8_0 repacking.")
+    p_serve.add_argument(
+        "--api-key",
+        type=str,
+        default=os.environ.get("GEMMA4_API_KEY"),
+        dest="api_key",
+        help="Optional API key (default: GEMMA4_API_KEY env var). Protects all endpoints except / and /health.",
+    )
+    p_serve.add_argument(
+        "--max-body-mb",
+        type=float,
+        default=10.0,
+        dest="max_body_mb",
+        help="Maximum HTTP request body size in MiB (default: 10.0).",
+    )
     p_serve.set_defaults(func=_cmd_serve)
 
     return parser

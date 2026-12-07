@@ -25,11 +25,15 @@ from gemma4 import (
     Gemma4Model,
     Gemma4Tokenizer,
     GenerationStats,
+    JsonSchemaConstraint,
     NativeBackend,
     PurePythonBackend,
     Sampler,
     SamplingParams,
     StreamingDecoder,
+    TokenConstraint,
+    compile_json_schema,
+    validate_json_against_schema,
 )
 from gemma4.backend_native import find_native_library
 from gemma4.gguf import GGUFValueType, dequantize_bytes_f32
@@ -176,6 +180,7 @@ def build_synthetic_gemma4_gguf(
     path: Path,
     weight_dtype: GGMLType = GGMLType.F32,
     seed: int = 2026,
+    include_json_chars: bool = False,
 ) -> dict[str, Any]:
     """Create a tiny Gemma 4 E2B-like GGUF exercising ALL architectural features.
 
@@ -215,10 +220,20 @@ def build_synthetic_gemma4_gguf(
         TOKEN_TYPE_UNKNOWN,
         TOKEN_TYPE_CONTROL,
     ]
-    base_pieces = [
-        "\u2581", "\u2581hello", "\u2581world", "hello", "world", "\u2581the",
-        "\u2581cat", "\u2581sat", "!", ".", ",", "?", "\n",
-    ]
+    if include_json_chars:
+        base_pieces = [
+            "{", "}", "[", "]", ":", ",", '"', " ",
+            "true", "false", "null",
+            "a", "b", "c", "d", "e", "f", "g", "h", "i", "k", "l", "m", "n",
+            "o", "p", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "-", ".",
+            "\u2581", "\u2581hello", "\u2581world", "hello", "world",
+        ]
+    else:
+        base_pieces = [
+            "\u2581", "\u2581hello", "\u2581world", "hello", "world", "\u2581the",
+            "\u2581cat", "\u2581sat", "!", ".", ",", "?", "\n",
+        ]
     for p in base_pieces:
         tokens.append(p)
         token_types.append(TOKEN_TYPE_NORMAL)
@@ -725,7 +740,13 @@ class TestSyntheticGemma4(unittest.TestCase):
                 f"PurePythonBackend batch vs sequential mismatch at {label}: max_abs_diff={max_diff}",
             )
 
-    def _assert_native_matches_pure(self, model_path: Path, tol: float = 1e-4) -> None:
+    def _assert_native_matches_pure(
+        self,
+        model_path: Path,
+        tol: float = 1e-4,
+        *,
+        ple_exact: bool = False,
+    ) -> None:
         if not self.has_native:
             self.skipTest("gemma4_native shared library not available")
 
@@ -735,7 +756,7 @@ class TestSyntheticGemma4(unittest.TestCase):
             cfg = Gemma4Config.from_gguf_metadata(gf.metadata)
             with (
                 PurePythonBackend(gf, cfg, max_ctx=32) as be_pure,
-                NativeBackend(gf, cfg, max_ctx=32, n_threads=2) as be_nat,
+                NativeBackend(gf, cfg, max_ctx=32, n_threads=2, ple_exact=ple_exact) as be_nat,
             ):
                 p_pf = be_pure.forward(seq[:6], pos_start=0, compute_logits=True)
                 n_pf = be_nat.forward(seq[:6], pos_start=0, compute_logits=True)
@@ -770,6 +791,102 @@ class TestSyntheticGemma4(unittest.TestCase):
 
     def test_native_vs_pure_parity_bf16(self) -> None:
         self._assert_native_matches_pure(self.bf16_path, tol=0.05)
+
+    def test_native_ple_exact_parity_f32(self) -> None:
+        self._assert_native_matches_pure(self.f32_path, tol=1e-4, ple_exact=True)
+
+    def test_native_ple_exact_parity_bf16(self) -> None:
+        self._assert_native_matches_pure(self.bf16_path, tol=1e-4, ple_exact=True)
+
+    def test_multiturn_kv_prefix_caching_parity(self) -> None:
+        """Verify SWA-safe KV prefix caching matches fresh evaluation (< 1e-5 logit diff)."""
+        sampling = SamplingParams(temperature=0.0)
+        backends_to_test: list[tuple[str, bool]] = [("pure", False)]
+        if self.has_native:
+            backends_to_test.append(("native", True))
+
+        for be_name, ple_exact in backends_to_test:
+            with Gemma4Model(
+                self.f32_path,
+                backend=be_name,
+                max_ctx=32,
+                n_threads=2,
+                ple_exact=ple_exact,
+            ) as m_cached, Gemma4Model(
+                self.f32_path,
+                backend=be_name,
+                max_ctx=32,
+                n_threads=2,
+                ple_exact=ple_exact,
+            ) as m_fresh:
+                # 1) Inside SWA window (n_swa = 4): prompt1 = 3 tokens, prompt2 = 4 tokens
+                p1 = "hello"
+                p2 = "hello world"
+                m_cached.generate(p1, max_tokens=1, sampling=sampling, stop_on_eog=False)
+                assert m_cached.last_stats is not None
+                self.assertEqual(m_cached.last_stats.cached_prompt_tokens, 0)
+
+                out_cached_short = m_cached.generate(
+                    p2, max_tokens=4, sampling=sampling, stop_on_eog=False
+                )
+                assert m_cached.last_stats is not None
+                self.assertGreater(m_cached.last_stats.cached_prompt_tokens, 0)
+
+                m_fresh.reset()
+                out_fresh_short = m_fresh.generate(
+                    p2, max_tokens=4, sampling=sampling, stop_on_eog=False
+                )
+                self.assertEqual(out_cached_short, out_fresh_short)
+
+                # 2) Across SWA wrap (> n_swa = 4): continue strictly forward from exact cached prefix
+                m_cached.reset()
+                p_long_1 = "hello world hello world"
+                r1 = m_cached.generate(p_long_1, max_tokens=3, sampling=sampling, stop_on_eog=False)
+                # Ensure KV cache length > n_swa (=4)
+                self.assertGreater(len(m_cached._cached_tokens), m_cached.config.n_swa)
+
+                # Exact continuation of the cached prompt + evaluated tokens
+                # Build p_long_2 by extending the exact cached prefix with 2 new tokens
+                cached_ids = list(m_cached._cached_tokens)
+                p_long_2_ids = cached_ids + [6, 7]
+                # Compare backend logits directly for bit-exactness (< 1e-5)
+                reuse = m_cached._compute_prefix_reuse(p_long_2_ids, need_logits=True)
+                self.assertEqual(reuse, len(cached_ids))
+                logits_cached = m_cached.backend.forward(
+                    p_long_2_ids[reuse:], reuse, compute_logits=True
+                )
+                m_fresh.reset()
+                logits_fresh = m_fresh.backend.forward(
+                    p_long_2_ids, 0, compute_logits=True
+                )
+                assert logits_cached is not None and logits_fresh is not None
+                max_diff = max(abs(a - b) for a, b in zip(logits_cached, logits_fresh))
+                self.assertLess(
+                    max_diff,
+                    1e-5,
+                    f"KV prefix cache across SWA wrap diverged ({be_name}): max_diff={max_diff}",
+                )
+
+                # 3) Unsafe SWA truncation: cached length > n_swa, new prompt shares only partial prefix
+                m_cached._cached_tokens = list(p_long_2_ids)
+                # Diverge at position 2 (< len(cached_ids) > n_swa) -> must NOT reuse!
+                p_diverged_ids = p_long_2_ids[:2] + [10, 11]
+                self.assertEqual(
+                    m_cached._compute_prefix_reuse(p_diverged_ids, need_logits=True),
+                    0,
+                )
+                # And high-level generate on a diverged prompt after SWA wrap must reset & match fresh
+                out_div_cached = m_cached.generate(
+                    "hello the cat", max_tokens=3, sampling=sampling, stop_on_eog=False
+                )
+                assert m_cached.last_stats is not None
+                self.assertEqual(m_cached.last_stats.cached_prompt_tokens, 0)
+                m_fresh.reset()
+                out_div_fresh = m_fresh.generate(
+                    "hello the cat", max_tokens=3, sampling=sampling, stop_on_eog=False
+                )
+                self.assertEqual(out_div_cached, out_div_fresh)
+                _ = r1
 
     def test_high_level_model_generate_and_stream(self) -> None:
         sampling = SamplingParams(temperature=0.0)
@@ -820,6 +937,8 @@ class TestSyntheticGemma4(unittest.TestCase):
         import urllib.request
         from gemma4 import create_server
 
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
         with Gemma4Model(self.f32_path, backend="pure", max_ctx=32) as model:
             srv = create_server(model, host="127.0.0.1", port=0, model_name="gemma4:test")
             port = srv.server_address[1]
@@ -828,12 +947,12 @@ class TestSyntheticGemma4(unittest.TestCase):
             try:
                 base = f"http://127.0.0.1:{port}"
                 # Ollama root + health + tags + models
-                self.assertEqual(urllib.request.urlopen(f"{base}/").read().decode(), "Ollama is running")
-                health = json.loads(urllib.request.urlopen(f"{base}/health").read().decode())
+                self.assertEqual(opener.open(f"{base}/").read().decode(), "Ollama is running")
+                health = json.loads(opener.open(f"{base}/health").read().decode())
                 self.assertEqual(health["status"], "ok")
-                tags = json.loads(urllib.request.urlopen(f"{base}/api/tags").read().decode())
+                tags = json.loads(opener.open(f"{base}/api/tags").read().decode())
                 self.assertEqual(tags["models"][0]["name"], "gemma4:test")
-                oai_models = json.loads(urllib.request.urlopen(f"{base}/v1/models").read().decode())
+                oai_models = json.loads(opener.open(f"{base}/v1/models").read().decode())
                 self.assertEqual(oai_models["data"][0]["id"], "gemma4:test")
 
                 # OpenAI /v1/chat/completions (non-streaming)
@@ -848,7 +967,7 @@ class TestSyntheticGemma4(unittest.TestCase):
                     }).encode(),
                     headers={"Content-Type": "application/json"},
                 )
-                oai = json.loads(urllib.request.urlopen(req).read().decode())
+                oai = json.loads(opener.open(req).read().decode())
                 self.assertEqual(oai["object"], "chat.completion")
                 self.assertIn("content", oai["choices"][0]["message"])
 
@@ -863,7 +982,7 @@ class TestSyntheticGemma4(unittest.TestCase):
                     }).encode(),
                     headers={"Content-Type": "application/json"},
                 )
-                lines = [json.loads(ln) for ln in urllib.request.urlopen(req2).read().decode().splitlines() if ln.strip()]
+                lines = [json.loads(ln) for ln in opener.open(req2).read().decode().splitlines() if ln.strip()]
                 self.assertTrue(lines[-1]["done"])
 
                 # llama-server /completion
@@ -872,11 +991,337 @@ class TestSyntheticGemma4(unittest.TestCase):
                     data=json.dumps({"prompt": "hello world", "n_predict": 4, "temperature": 0.0}).encode(),
                     headers={"Content-Type": "application/json"},
                 )
-                ls = json.loads(urllib.request.urlopen(req3).read().decode())
+                ls = json.loads(opener.open(req3).read().decode())
                 self.assertIn("content", ls)
             finally:
                 srv.shutdown()
                 srv.server_close()
+
+    def test_server_auth_hardening_and_structured_output(self) -> None:
+        import json
+        import threading
+        import urllib.error
+        import urllib.request
+        from gemma4 import create_server
+
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        json_gguf = Path(self._tmpdir.name) / "synth_gemma4_json.gguf"
+        build_synthetic_gemma4_gguf(
+            json_gguf, GGMLType.F32, seed=303, include_json_chars=True
+        )
+
+        api_key = "secret-test-key-42"
+        simple_schema = {
+            "type": "object",
+            "properties": {
+                "ok": {"type": "boolean"},
+                "n": {"type": "integer", "minimum": 0, "maximum": 9},
+            },
+            "required": ["ok", "n"],
+            "additionalProperties": False,
+        }
+
+        with Gemma4Model(json_gguf, backend="pure", max_ctx=128) as model:
+            srv = create_server(
+                model,
+                host="127.0.0.1",
+                port=0,
+                model_name="gemma4:auth",
+                api_key=api_key,
+                max_body_bytes=512,
+                request_timeout=30.0,
+            )
+            port = srv.server_address[1]
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+
+                # 1. Open endpoints (/ and /health) work WITHOUT auth
+                self.assertEqual(opener.open(f"{base}/").read().decode(), "Ollama is running")
+                health = json.loads(opener.open(f"{base}/health").read().decode())
+                self.assertEqual(health["status"], "ok")
+
+                # 2. Protected endpoints return 401 + WWW-Authenticate without/wrong key
+                for headers in ({}, {"Authorization": "Bearer wrong-key"}, {"X-API-Key": "wrong"}):
+                    req_unauth = urllib.request.Request(f"{base}/v1/models", headers=headers)
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        opener.open(req_unauth)
+                    self.assertEqual(ctx.exception.code, 401)
+                    self.assertEqual(ctx.exception.headers.get("WWW-Authenticate"), "Bearer")
+                    err_body = json.loads(ctx.exception.read().decode())
+                    self.assertEqual(err_body["error"]["code"], "invalid_api_key")
+
+                # 3. Valid Authorization: Bearer and X-API-Key both succeed
+                req_bearer = urllib.request.Request(
+                    f"{base}/v1/models",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                )
+                self.assertEqual(
+                    json.loads(opener.open(req_bearer).read().decode())["data"][0]["id"],
+                    "gemma4:auth",
+                )
+                req_xkey = urllib.request.Request(
+                    f"{base}/api/tags",
+                    headers={"X-API-Key": api_key},
+                )
+                self.assertEqual(
+                    json.loads(opener.open(req_xkey).read().decode())["models"][0]["name"],
+                    "gemma4:auth",
+                )
+
+                # 4. Oversized body returns 413 Payload Too Large
+                big_payload = json.dumps({"prompt": "a" * 1024}).encode("utf-8")
+                req_big = urllib.request.Request(
+                    f"{base}/completion",
+                    data=big_payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {api_key}",
+                    },
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_big:
+                    opener.open(req_big)
+                self.assertEqual(ctx_big.exception.code, 413)
+
+                # 5. OpenAI response_format=json_schema produces valid schema-conforming JSON
+                req_oai_schema = urllib.request.Request(
+                    f"{base}/v1/chat/completions",
+                    data=json.dumps({
+                        "model": "gemma4:auth",
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "temperature": 0.0,
+                        "repeat_penalty": 1.5,
+                        "max_tokens": 64,
+                        "stream": False,
+                        "response_format": {
+                            "type": "json_schema",
+                            "json_schema": {"name": "status", "schema": simple_schema},
+                        },
+                    }).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {api_key}",
+                    },
+                )
+                oai_resp = json.loads(opener.open(req_oai_schema).read().decode())
+                oai_content = oai_resp["choices"][0]["message"]["content"]
+                oai_parsed = json.loads(oai_content)
+                self.assertTrue(
+                    validate_json_against_schema(oai_parsed, simple_schema),
+                    f"OpenAI json_schema output invalid: {oai_content!r}",
+                )
+
+                # 6. Ollama format=<schema dict> produces valid schema-conforming JSON
+                req_ollama_schema = urllib.request.Request(
+                    f"{base}/api/chat",
+                    data=json.dumps({
+                        "model": "gemma4:auth",
+                        "messages": [{"role": "user", "content": "hello"}],
+                        "options": {"temperature": 0.0, "repeat_penalty": 1.5, "num_predict": 64},
+                        "stream": False,
+                        "format": simple_schema,
+                    }).encode("utf-8"),
+                    headers={
+                        "Content-Type": "application/json",
+                        "X-API-Key": api_key,
+                    },
+                )
+                ol_resp = json.loads(opener.open(req_ollama_schema).read().decode())
+                ol_content = ol_resp["message"]["content"]
+                ol_parsed = json.loads(ol_content)
+                self.assertTrue(
+                    validate_json_against_schema(ol_parsed, simple_schema),
+                    f"Ollama format schema output invalid: {ol_content!r}",
+                )
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 5b. Structured Output / JsonSchemaConstraint Unit Tests
+# ---------------------------------------------------------------------------
+
+class TestStructuredOutput(unittest.TestCase):
+    @staticmethod
+    def _make_json_tokenizer() -> Gemma4Tokenizer:
+        tokens = ["<pad>", "<eos>", "<bos>", "<unk>", "<turn|>"]
+        ttypes = [
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_CONTROL,
+            TOKEN_TYPE_UNKNOWN,
+            TOKEN_TYPE_CONTROL,
+        ]
+        # Single printable ASCII chars + common JSON/word tokens
+        chars = [chr(c) for c in range(32, 127)]
+        extras = [
+            "true", "false", "null", "get_weather", "search_docs",
+            "city", "unit", "query", "limit", "Paris", "celsius", "fahrenheit",
+            "name", "address", "zip", "tags", "tool", "args",
+        ]
+        for piece in chars + extras:
+            if piece not in tokens:
+                tokens.append(piece)
+                ttypes.append(TOKEN_TYPE_NORMAL)
+        return Gemma4Tokenizer(tokens, ttypes, merges=())
+
+    def _run_constrained_random_decode(
+        self,
+        tok: Gemma4Tokenizer,
+        schema: dict[str, Any],
+        *,
+        seed: int = 123,
+        max_steps: int = 128,
+    ) -> Any:
+        import json
+
+        rng = random.Random(seed)
+        constraint = compile_json_schema(tok, schema)
+        self.assertIsInstance(constraint, TokenConstraint)
+        self.assertIsInstance(constraint, JsonSchemaConstraint)
+        constraint.reset()
+        sampler = Sampler(SamplingParams(temperature=0.0))
+
+        gen_ids: list[int] = []
+        for _ in range(max_steps):
+            allowed = constraint.allowed_token_ids()
+            self.assertIsNotNone(allowed)
+            assert allowed is not None
+            self.assertGreater(len(allowed), 0)
+            logits = [rng.uniform(-5.0, 5.0) for _ in range(tok.vocab_size)]
+            # Bias EOG slightly upward once complete so random decode terminates cleanly
+            if constraint.is_complete():
+                logits[tok.eos_token_id] = 10.0
+            tid = sampler.sample(logits, allowed_tokens=allowed)
+            self.assertIn(tid, allowed)
+            constraint.advance(tid)
+            if tok.is_eog(tid):
+                break
+            gen_ids.append(tid)
+
+        text = tok.decode(gen_ids, skip_special=True)
+        parsed = json.loads(text)
+        self.assertTrue(
+            validate_json_against_schema(parsed, schema),
+            f"Constrained output failed schema validation: {text!r}",
+        )
+        return parsed
+
+    def test_nested_object_schema(self) -> None:
+        tok = self._make_json_tokenizer()
+        schema = {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "minLength": 1, "maxLength": 12},
+                "address": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string", "enum": ["Paris", "Berlin"]},
+                        "zip": {"type": "integer", "minimum": 10, "maximum": 99},
+                    },
+                    "required": ["city", "zip"],
+                    "additionalProperties": False,
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string", "maxLength": 6},
+                    "minItems": 1,
+                    "maxItems": 3,
+                },
+            },
+            "required": ["name", "address", "tags"],
+            "additionalProperties": False,
+        }
+        parsed = self._run_constrained_random_decode(tok, schema, seed=11)
+        self.assertIn(parsed["address"]["city"], ("Paris", "Berlin"))
+        self.assertGreaterEqual(parsed["address"]["zip"], 10)
+        self.assertLessEqual(parsed["address"]["zip"], 99)
+        self.assertGreaterEqual(len(parsed["tags"]), 1)
+
+    def test_anyof_tool_calling_schema(self) -> None:
+        tok = self._make_json_tokenizer()
+        tool_schema = {
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "tool": {"const": "get_weather"},
+                        "args": {
+                            "type": "object",
+                            "properties": {
+                                "city": {"type": "string", "minLength": 1, "maxLength": 10},
+                                "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                            },
+                            "required": ["city", "unit"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "required": ["tool", "args"],
+                    "additionalProperties": False,
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "tool": {"const": "search_docs"},
+                        "args": {
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string", "minLength": 1, "maxLength": 10},
+                                "limit": {"type": "integer", "minimum": 1, "maximum": 5},
+                            },
+                            "required": ["query", "limit"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "required": ["tool", "args"],
+                    "additionalProperties": False,
+                },
+            ]
+        }
+        parsed = self._run_constrained_random_decode(tok, tool_schema, seed=22)
+        self.assertIn(parsed["tool"], ("get_weather", "search_docs"))
+
+    def test_ref_defs_and_validator(self) -> None:
+        tok = self._make_json_tokenizer()
+        schema = {
+            "$defs": {
+                "Point": {
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "integer", "minimum": 0, "maximum": 9},
+                        "y": {"type": "integer", "minimum": 0, "maximum": 9},
+                    },
+                    "required": ["x", "y"],
+                    "additionalProperties": False,
+                }
+            },
+            "type": "object",
+            "properties": {
+                "a": {"$ref": "#/$defs/Point"},
+                "b": {"$ref": "#/$defs/Point"},
+            },
+            "required": ["a", "b"],
+            "additionalProperties": False,
+        }
+        parsed = self._run_constrained_random_decode(tok, schema, seed=33)
+        self.assertIn("x", parsed["a"])
+        self.assertIn("y", parsed["b"])
+
+        # Explicit positive & negative validation checks
+        self.assertTrue(
+            validate_json_against_schema({"a": {"x": 1, "y": 2}, "b": {"x": 3, "y": 4}}, schema)
+        )
+        self.assertFalse(
+            validate_json_against_schema({"a": {"x": 1}, "b": {"x": 3, "y": 4}}, schema)
+        )
+        self.assertFalse(
+            validate_json_against_schema({"a": {"x": 99, "y": 2}, "b": {"x": 3, "y": 4}}, schema)
+        )
+        self.assertFalse(
+            validate_json_against_schema({"a": {"x": True, "y": 2}, "b": {"x": 3, "y": 4}}, schema)
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -913,6 +1358,74 @@ class TestRealGemma4E2B(unittest.TestCase):
             assert model.last_stats is not None
             self.assertGreater(model.last_stats.generated_tokens, 0)
             self.assertGreater(model.last_stats.prompt_tps, 0.0)
+
+    def test_tool_calling_json_schema(self) -> None:
+        import json
+
+        if find_native_library() is None:
+            self.skipTest("gemma4_native shared library not available for real-model integration test")
+
+        tool_schema = {
+            "anyOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "tool": {"const": "get_weather"},
+                        "arguments": {
+                            "type": "object",
+                            "properties": {
+                                "city": {"type": "string", "minLength": 1},
+                                "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                            },
+                            "required": ["city", "unit"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "required": ["tool", "arguments"],
+                    "additionalProperties": False,
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "tool": {"const": "calculate"},
+                        "arguments": {
+                            "type": "object",
+                            "properties": {
+                                "expression": {"type": "string", "minLength": 1},
+                            },
+                            "required": ["expression"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    "required": ["tool", "arguments"],
+                    "additionalProperties": False,
+                },
+            ]
+        }
+
+        with Gemma4Model(REAL_MODEL_PATH, backend="native", max_ctx=512, n_threads=8) as model:
+            reply = model.chat(
+                [
+                    {
+                        "role": "user",
+                        "content": (
+                            "Call the get_weather tool for Paris in celsius. "
+                            "Reply with ONLY a JSON object."
+                        ),
+                    }
+                ],
+                max_tokens=64,
+                sampling=SamplingParams(temperature=0.0),
+                json_schema=tool_schema,
+            )
+            parsed = json.loads(reply)
+            self.assertTrue(
+                validate_json_against_schema(parsed, tool_schema),
+                f"Real Gemma 4 E2B tool-calling JSON invalid: {reply!r}",
+            )
+            self.assertEqual(parsed["tool"], "get_weather")
+            self.assertIn("paris", parsed["arguments"]["city"].lower())
+            self.assertEqual(parsed["arguments"]["unit"], "celsius")
 
 
 if __name__ == "__main__":

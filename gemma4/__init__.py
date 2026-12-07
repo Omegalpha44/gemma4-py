@@ -9,9 +9,15 @@ from .engine import Gemma4Model, GenerationStats
 from .gguf import GGMLType, GGUFFile
 from .sampler import Sampler, SamplingParams
 from .server import Gemma4HTTPServer, create_server, serve_model
+from .structured import (
+    JsonSchemaConstraint,
+    TokenConstraint,
+    compile_json_schema,
+    validate_json_against_schema,
+)
 from .tokenizer import Gemma4Tokenizer, StreamingDecoder
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 # Convenience alias for loading a Gemma 4 GGUF model.
 load = Gemma4Model
@@ -27,6 +33,10 @@ __all__ = [
     "GGMLType",
     "SamplingParams",
     "Sampler",
+    "TokenConstraint",
+    "JsonSchemaConstraint",
+    "compile_json_schema",
+    "validate_json_against_schema",
     "NativeBackend",
     "PurePythonBackend",
     "Gemma4HTTPServer",

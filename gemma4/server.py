@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -53,7 +54,7 @@ __all__ = [
     "serve_model",
 ]
 
-_SERVER_VERSION = "0.1.0"
+_SERVER_VERSION = "0.2.0"
 _OLLAMA_BANNER = b"Ollama is running"
 
 _PARAM_SIZE_RE = re.compile(r"(?:^|[-_\s])(E?\d+(?:\.\d+)?[BM](?:-A\d+(?:\.\d+)?[BM])?)(?:$|[-_\s.])", re.IGNORECASE)
@@ -388,6 +389,43 @@ def _finish_reason(
     return "stop"
 
 
+class _PayloadTooLargeError(Exception):
+    """Raised when an incoming HTTP request body exceeds ``max_body_bytes``."""
+
+
+def _parse_openai_response_format(
+    raw_rf: Any,
+) -> tuple[bool, Optional[dict[str, Any]]]:
+    """Parse OpenAI ``response_format`` into ``(json_mode, json_schema)``."""
+    if not isinstance(raw_rf, Mapping):
+        return False, None
+    rf_type = str(raw_rf.get("type") or "").strip().lower()
+    if rf_type == "json_object":
+        return True, None
+    if rf_type == "json_schema":
+        js = raw_rf.get("json_schema")
+        if isinstance(js, Mapping):
+            inner = js.get("schema")
+            if isinstance(inner, Mapping):
+                return False, dict(inner)
+            if any(k in js for k in ("type", "properties", "anyOf", "oneOf", "items", "$ref")):
+                return False, dict(js)
+        direct_schema = raw_rf.get("schema")
+        if isinstance(direct_schema, Mapping):
+            return False, dict(direct_schema)
+        return True, None
+    return False, None
+
+
+def _parse_ollama_format(raw_fmt: Any) -> tuple[bool, Optional[dict[str, Any]]]:
+    """Parse Ollama ``format`` field into ``(json_mode, json_schema)``."""
+    if raw_fmt == "json":
+        return True, None
+    if isinstance(raw_fmt, Mapping):
+        return False, dict(raw_fmt)
+    return False, None
+
+
 # ---------------------------------------------------------------------------
 # HTTP Server & Request Handler
 # ---------------------------------------------------------------------------
@@ -407,6 +445,9 @@ class Gemma4HTTPServer(ThreadingHTTPServer):
         model_name: Optional[str] = None,
         file_size: int = 0,
         quiet: bool = False,
+        api_key: Optional[str] = None,
+        max_body_bytes: int = 10 * 1024 * 1024,
+        request_timeout: float = 120.0,
     ) -> None:
         self.model: Any = model
         self.model_path: str = _detect_model_path(model)
@@ -424,6 +465,9 @@ class Gemma4HTTPServer(ThreadingHTTPServer):
             f"{self.model_alias}:{self.file_size}:{self.model_path}".encode("utf-8")
         ).hexdigest()
         self.quiet: bool = quiet
+        self.api_key: Optional[str] = api_key if (api_key is not None and api_key != "") else None
+        self.max_body_bytes: int = max(1, int(max_body_bytes))
+        self.request_timeout: float = float(request_timeout)
 
         # Serializes stateful KV-cache generation across concurrent HTTP clients
         # without blocking /health, /, /v1/models, /api/tags, /api/version, etc.
@@ -440,6 +484,12 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server: Gemma4HTTPServer
 
+    def setup(self) -> None:
+        super().setup()
+        timeout = getattr(self.server, "request_timeout", None)
+        if timeout is not None and timeout > 0:
+            self.connection.settimeout(timeout)
+
     # -- Logging -------------------------------------------------------------
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -455,7 +505,7 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
     def _send_cors_headers(self) -> None:
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key")
 
     def _send_bytes(
         self,
@@ -464,9 +514,13 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
         content_type: str,
         *,
         head_only: bool = False,
+        extra_headers: Optional[Mapping[str, str]] = None,
     ) -> None:
         self.send_response(status)
         self._send_cors_headers()
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
@@ -475,9 +529,20 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         self.wfile.flush()
 
-    def _send_json(self, status: int, payload: Any) -> None:
+    def _send_json(
+        self,
+        status: int,
+        payload: Any,
+        *,
+        extra_headers: Optional[Mapping[str, str]] = None,
+    ) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        self._send_bytes(status, raw, "application/json; charset=utf-8")
+        self._send_bytes(
+            status,
+            raw,
+            "application/json; charset=utf-8",
+            extra_headers=extra_headers,
+        )
 
     def _send_error_json(
         self,
@@ -489,6 +554,43 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
             status,
             {"error": {"message": message, "type": error_type}},
         )
+
+    def _check_auth(self, *, head_only: bool = False) -> bool:
+        """Verify ``Authorization: Bearer`` or ``X-API-Key`` when ``api_key`` is configured."""
+        expected = getattr(self.server, "api_key", None)
+        if not expected:
+            return True
+
+        candidate = ""
+        auth_header = self.headers.get("Authorization")
+        if auth_header:
+            stripped = auth_header.strip()
+            if len(stripped) >= 7 and stripped[:7].lower() == "bearer ":
+                candidate = stripped[7:].strip()
+        if not candidate:
+            x_api_key = self.headers.get("X-API-Key")
+            if x_api_key:
+                candidate = x_api_key.strip()
+
+        if candidate and hmac.compare_digest(candidate, expected):
+            return True
+
+        payload = {
+            "error": {
+                "message": "Invalid or missing API key",
+                "type": "authentication_error",
+                "code": "invalid_api_key",
+            }
+        }
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(
+            401,
+            raw,
+            "application/json; charset=utf-8",
+            head_only=head_only,
+            extra_headers={"WWW-Authenticate": "Bearer"},
+        )
+        return False
 
     def _begin_chunked_stream(self, content_type: str) -> None:
         self.send_response(200)
@@ -524,9 +626,11 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
         self._write_chunk(line.encode("utf-8"))
 
     def _read_request_body(self) -> bytes:
+        max_bytes = getattr(self.server, "max_body_bytes", 10 * 1024 * 1024)
         te = (self.headers.get("Transfer-Encoding") or "").lower()
         if "chunked" in te:
             chunks: list[bytes] = []
+            total = 0
             while True:
                 size_line = self.rfile.readline()
                 if not size_line:
@@ -542,6 +646,11 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
                         if not trailer or trailer in (b"\r\n", b"\n"):
                             break
                     break
+                total += chunk_len
+                if total > max_bytes:
+                    raise _PayloadTooLargeError(
+                        f"Request body exceeds maximum allowed size of {max_bytes} bytes"
+                    )
                 chunks.append(self.rfile.read(chunk_len))
                 self.rfile.readline()  # trailing CRLF
             return b"".join(chunks)
@@ -552,11 +661,18 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
         length = int(cl)
         if length <= 0:
             return b""
+        if length > max_bytes:
+            raise _PayloadTooLargeError(
+                f"Request Content-Length ({length} bytes) exceeds maximum allowed size of {max_bytes} bytes"
+            )
         return self.rfile.read(length)
 
     def _read_json_body(self, *, allow_empty: bool = False) -> Optional[dict[str, Any]]:
         try:
             raw = self._read_request_body()
+        except _PayloadTooLargeError as exc:
+            self._send_error_json(413, str(exc), error_type="invalid_request_error")
+            return None
         except Exception as exc:
             self._send_error_json(400, f"Failed to read request body: {exc}")
             return None
@@ -603,6 +719,8 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
             body = json.dumps({"status": "ok"}).encode("utf-8")
             self._send_bytes(200, body, "application/json; charset=utf-8", head_only=True)
             return
+        if not self._check_auth(head_only=True):
+            return
         self._send_bytes(404, b"", "application/json; charset=utf-8", head_only=True)
 
     def do_GET(self) -> None:
@@ -612,6 +730,8 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/health":
             self._send_json(200, {"status": "ok"})
+            return
+        if not self._check_auth():
             return
         if path == "/props":
             self._handle_props()
@@ -634,6 +754,8 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
         self._send_error_json(404, f"Unknown endpoint: GET {path}", error_type="not_found_error")
 
     def do_POST(self) -> None:
+        if not self._check_auth():
+            return
         path = self._normalized_path()
         if path == "/v1/chat/completions":
             self._handle_openai_chat_completions()
@@ -872,6 +994,7 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
         include_usage = bool(
             isinstance(stream_options, Mapping) and stream_options.get("include_usage")
         )
+        json_mode, json_schema = _parse_openai_response_format(body.get("response_format"))
 
         cmpl_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
@@ -887,6 +1010,8 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
                         max_tokens=max_tokens,
                         sampling=sampling,
                         enable_thinking=enable_thinking,
+                        json_schema=json_schema,
+                        json_mode=json_mode,
                     )
                     for out_piece in self._iter_filtered(gen, stop_filter):
                         chunks.append(out_piece)
@@ -956,6 +1081,8 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
                     max_tokens=max_tokens,
                     sampling=sampling,
                     enable_thinking=enable_thinking,
+                    json_schema=json_schema,
+                    json_mode=json_mode,
                 )
                 for out_piece in self._iter_filtered(gen, stop_filter):
                     self._write_sse_json(
@@ -1044,6 +1171,7 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
         include_usage = bool(
             isinstance(stream_options, Mapping) and stream_options.get("include_usage")
         )
+        json_mode, json_schema = _parse_openai_response_format(body.get("response_format"))
 
         cmpl_id = f"cmpl-{uuid.uuid4().hex[:24]}"
         created = int(time.time())
@@ -1060,6 +1188,8 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
                         sampling=sampling,
                         add_bos=True,
                         stop_on_eog=True,
+                        json_schema=json_schema,
+                        json_mode=json_mode,
                     )
                     for out_piece in self._iter_filtered(gen, stop_filter):
                         chunks.append(out_piece)
@@ -1113,6 +1243,8 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
                     sampling=sampling,
                     add_bos=True,
                     stop_on_eog=True,
+                    json_schema=json_schema,
+                    json_mode=json_mode,
                 )
                 for out_piece in self._iter_filtered(gen, stop_filter):
                     self._write_sse_json(
@@ -1194,6 +1326,10 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
         sampling = _build_sampling(body, default_temperature=0.7)
         stops = _normalize_stop(body.get("stop"))
         stop_filter = _StopSequenceFilter(stops)
+        raw_schema = body.get("json_schema")
+        json_schema: Optional[dict[str, Any]] = (
+            dict(raw_schema) if isinstance(raw_schema, Mapping) else None
+        )
 
         if not stream:
             t0 = time.perf_counter()
@@ -1206,6 +1342,7 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
                         sampling=sampling,
                         add_bos=True,
                         stop_on_eog=True,
+                        json_schema=json_schema,
                     )
                     for out_piece in self._iter_filtered(gen, stop_filter):
                         chunks.append(out_piece)
@@ -1248,6 +1385,7 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
                     sampling=sampling,
                     add_bos=True,
                     stop_on_eog=True,
+                    json_schema=json_schema,
                 )
                 for out_piece in self._iter_filtered(gen, stop_filter):
                     self._write_sse_json({"content": out_piece, "stop": False})
@@ -1313,6 +1451,7 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
 
         stops = _normalize_stop(opt_map.get("stop") if "stop" in opt_map else body.get("stop"))
         stop_filter = _StopSequenceFilter(stops)
+        json_mode, json_schema = _parse_ollama_format(body.get("format"))
 
         use_raw = raw or ("<|turn>" in prompt)
         chat_messages: list[dict[str, str]] = []
@@ -1329,12 +1468,16 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
                     sampling=sampling,
                     add_bos=True,
                     stop_on_eog=True,
+                    json_schema=json_schema,
+                    json_mode=json_mode,
                 )
             return self.server.model.stream_chat(
                 chat_messages,
                 max_tokens=max_tokens,
                 sampling=sampling,
                 enable_thinking=think,
+                json_schema=json_schema,
+                json_mode=json_mode,
             )
 
         if not stream:
@@ -1435,6 +1578,7 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
 
         stops = _normalize_stop(opt_map.get("stop") if "stop" in opt_map else body.get("stop"))
         stop_filter = _StopSequenceFilter(stops)
+        json_mode, json_schema = _parse_ollama_format(body.get("format"))
 
         if not stream:
             t0 = time.perf_counter()
@@ -1446,6 +1590,8 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
                         max_tokens=max_tokens,
                         sampling=sampling,
                         enable_thinking=think,
+                        json_schema=json_schema,
+                        json_mode=json_mode,
                     )
                     for out_piece in self._iter_filtered(gen, stop_filter):
                         chunks.append(out_piece)
@@ -1484,6 +1630,8 @@ class Gemma4RequestHandler(BaseHTTPRequestHandler):
                     max_tokens=max_tokens,
                     sampling=sampling,
                     enable_thinking=think,
+                    json_schema=json_schema,
+                    json_mode=json_mode,
                 )
                 for out_piece in self._iter_filtered(gen, stop_filter):
                     self._write_ndjson(
@@ -1535,6 +1683,9 @@ def create_server(
     port: int = 11434,
     model_name: Optional[str] = None,
     file_size: int = 0,
+    api_key: Optional[str] = None,
+    max_body_bytes: int = 10 * 1024 * 1024,
+    request_timeout: float = 120.0,
 ) -> Gemma4HTTPServer:
     """Create and bind a ``Gemma4HTTPServer`` ready to serve ``model``."""
     return Gemma4HTTPServer(
@@ -1542,6 +1693,9 @@ def create_server(
         model,
         model_name=model_name,
         file_size=file_size,
+        api_key=api_key,
+        max_body_bytes=max_body_bytes,
+        request_timeout=request_timeout,
     )
 
 
@@ -1551,6 +1705,9 @@ def serve_model(
     port: int = 11434,
     model_name: Optional[str] = None,
     file_size: int = 0,
+    api_key: Optional[str] = None,
+    max_body_bytes: int = 10 * 1024 * 1024,
+    request_timeout: float = 120.0,
 ) -> None:
     """Start the unified OpenAI / Ollama / llama.cpp HTTP server until Ctrl+C."""
     server = create_server(
@@ -1559,6 +1716,9 @@ def serve_model(
         port=port,
         model_name=model_name,
         file_size=file_size,
+        api_key=api_key,
+        max_body_bytes=max_body_bytes,
+        request_timeout=request_timeout,
     )
     bound_host, bound_port = server.server_address[:2]
     display_host = "127.0.0.1" if bound_host in ("0.0.0.0", "") else str(bound_host)

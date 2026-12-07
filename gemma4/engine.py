@@ -17,6 +17,7 @@ from .backend_pure import PurePythonBackend
 from .config import Gemma4Config
 from .gguf import GGUFFile
 from .sampler import Sampler, SamplingParams
+from .structured import TokenConstraint, compile_json_schema
 from .tokenizer import Gemma4Tokenizer
 
 _BackendType = Union[NativeBackend, PurePythonBackend]
@@ -34,6 +35,7 @@ class GenerationStats:
     backend: str
     prompt_tps: float
     decode_tps: float
+    cached_prompt_tokens: int = 0
 
 
 class Gemma4Model:
@@ -52,6 +54,7 @@ class Gemma4Model:
         max_ctx: int = 4096,
         n_threads: Optional[int] = None,
         lib_path: Optional[Union[str, os.PathLike[str]]] = None,
+        ple_exact: bool = False,
     ) -> None:
         if backend not in ("auto", "native", "pure"):
             raise ValueError(
@@ -64,10 +67,12 @@ class Gemma4Model:
         self._model_path: str = os.fspath(model_path)
         self._max_ctx: int = int(max_ctx)
         self._n_threads: Optional[int] = n_threads
+        self._ple_exact: bool = bool(ple_exact)
         self._gguf: Optional[GGUFFile] = None
         self._backend: Optional[_BackendType] = None
         self._closed: bool = False
         self._pos: int = 0
+        self._cached_tokens: list[int] = []
         self._last_stats: Optional[GenerationStats] = None
 
         try:
@@ -85,6 +90,7 @@ class Gemma4Model:
                     max_ctx=self._max_ctx,
                     n_threads=n_threads,
                     lib_path=lib_path,
+                    ple_exact=self._ple_exact,
                 )
             elif backend == "pure":
                 self._backend = PurePythonBackend(
@@ -102,6 +108,7 @@ class Gemma4Model:
                         max_ctx=self._max_ctx,
                         n_threads=n_threads,
                         lib_path=lib_path,
+                        ple_exact=self._ple_exact,
                     )
                 except (FileNotFoundError, OSError, RuntimeError):
                     self._backend = PurePythonBackend(
@@ -171,6 +178,7 @@ class Gemma4Model:
         assert self._backend is not None
         self._backend.reset_kv()
         self._pos = 0
+        self._cached_tokens.clear()
 
     def close(self) -> None:
         """Release backend buffers and close the underlying GGUF mmap."""
@@ -201,6 +209,42 @@ class Gemma4Model:
         except Exception:
             pass
 
+    def _resolve_constraint(
+        self,
+        json_schema: Optional[dict[str, Any]],
+        json_mode: bool,
+        constraint: Optional[TokenConstraint],
+    ) -> Optional[TokenConstraint]:
+        if constraint is not None:
+            return constraint
+        if json_schema is not None or json_mode:
+            return compile_json_schema(self._tokenizer, json_schema)
+        return None
+
+    def _compute_prefix_reuse(
+        self, prompt_ids: Sequence[int], *, need_logits: bool
+    ) -> int:
+        """Compute SWA-safe KV cache prefix length to reuse for ``prompt_ids``."""
+        cached = self._cached_tokens
+        if not cached:
+            return 0
+        limit = min(len(cached), len(prompt_ids))
+        common = 0
+        while common < limit and cached[common] == prompt_ids[common]:
+            common += 1
+        if common <= 0:
+            return 0
+        # SWA ring-buffer safety rule:
+        # Prefix reuse is bit-exact ONLY if cached length did not exceed n_swa
+        # (no ring-buffer wrap overwrite occurred) OR the entire cached prefix
+        # is reused verbatim (continuing strictly forward from the exact end).
+        if not (len(cached) <= self._config.n_swa or common == len(cached)):
+            return 0
+        if need_logits:
+            # At least 1 token must run to produce next-token logits.
+            return min(common, len(prompt_ids) - 1)
+        return common
+
     def stream_generate(
         self,
         prompt: str,
@@ -208,12 +252,16 @@ class Gemma4Model:
         sampling: Optional[SamplingParams] = None,
         add_bos: bool = True,
         stop_on_eog: bool = True,
+        json_schema: Optional[dict[str, Any]] = None,
+        json_mode: bool = False,
+        constraint: Optional[TokenConstraint] = None,
     ) -> Iterator[str]:
         """Stream generated text pieces for ``prompt``.
 
-        Uses ``StreamingDecoder`` for clean multi-byte UTF-8 handling and takes
-        the zero-copy C argmax fast path when running greedy decoding on
-        ``NativeBackend``.
+        Uses ``StreamingDecoder`` for clean multi-byte UTF-8 handling, SWA-safe
+        multi-turn KV prefix caching, optional JSON/Schema constrained decoding,
+        and the zero-copy C argmax fast path when running unconstrained greedy
+        decoding on ``NativeBackend``.
         """
         self._ensure_open()
         assert self._backend is not None
@@ -232,22 +280,40 @@ class Gemma4Model:
                 f"Prompt length ({n_prompt} tokens) exceeds max_ctx ({self._max_ctx})"
             )
 
-        self.reset()
+        active_constraint = self._resolve_constraint(json_schema, json_mode, constraint)
+        if active_constraint is not None:
+            active_constraint.reset()
+
         backend = self._backend
         tokenizer = self._tokenizer
         decoder = tokenizer.streaming_decoder(skip_special=True)
         is_native = isinstance(backend, NativeBackend)
         fast_greedy = (
             is_native
+            and active_constraint is None
             and params.temperature <= 0.0
             and params.repeat_penalty == 1.0
         )
         sampler = None if fast_greedy else Sampler(params)
 
+        reuse = self._compute_prefix_reuse(prompt_ids, need_logits=(max_tokens > 0))
+        if reuse == 0:
+            backend.reset_kv()
+            self._cached_tokens.clear()
+        cached_prompt_tokens = reuse
+        eval_prompt_ids = prompt_ids[reuse:]
+        n_eval_prompt = len(eval_prompt_ids)
+
         if max_tokens <= 0:
             t_pf0 = time.perf_counter()
-            backend.forward(prompt_ids, 0, compute_logits=False)
+            if eval_prompt_ids:
+                try:
+                    backend.forward(eval_prompt_ids, reuse, compute_logits=False)
+                except BaseException:
+                    self._cached_tokens.clear()
+                    raise
             prefill_s = time.perf_counter() - t_pf0
+            self._cached_tokens = list(prompt_ids)
             self._pos = n_prompt
             self._last_stats = GenerationStats(
                 prompt_tokens=n_prompt,
@@ -256,8 +322,9 @@ class Gemma4Model:
                 prefill_ms=prefill_s * 1000.0,
                 decode_ms=0.0,
                 backend=backend.name,
-                prompt_tps=(n_prompt / prefill_s) if prefill_s > 0.0 else 0.0,
+                prompt_tps=(n_eval_prompt / prefill_s) if prefill_s > 0.0 and n_eval_prompt > 0 else 0.0,
                 decode_tps=0.0,
+                cached_prompt_tokens=cached_prompt_tokens,
             )
             return
 
@@ -268,20 +335,36 @@ class Gemma4Model:
         prefill_s = 0.0
 
         try:
-            # Prefill prompt and obtain first generated token
+            # Prefill prompt (or uncached suffix) and obtain first generated token
             t_pf0 = time.perf_counter()
-            if fast_greedy:
-                assert isinstance(backend, NativeBackend)
-                next_tok = backend.forward_argmax(prompt_ids, 0)
-            else:
-                assert sampler is not None
-                logits = backend.forward(prompt_ids, 0, compute_logits=True)
-                assert logits is not None
-                next_tok = sampler.sample(logits, recent_tokens)
+            try:
+                if fast_greedy:
+                    assert isinstance(backend, NativeBackend)
+                    next_tok = backend.forward_argmax(eval_prompt_ids, reuse)
+                else:
+                    assert sampler is not None
+                    logits = backend.forward(eval_prompt_ids, reuse, compute_logits=True)
+                    assert logits is not None
+                    allowed = (
+                        active_constraint.allowed_token_ids()
+                        if active_constraint is not None
+                        else None
+                    )
+                    next_tok = sampler.sample(
+                        logits, recent_tokens, allowed_tokens=allowed
+                    )
+            except BaseException:
+                self._cached_tokens.clear()
+                raise
             prefill_s = time.perf_counter() - t_pf0
 
+            # All prompt_ids are now committed in the KV cache.
+            self._cached_tokens = list(prompt_ids)
             pos = n_prompt
             self._pos = pos
+
+            if active_constraint is not None:
+                active_constraint.advance(next_tok)
 
             # Autoregressive decode loop
             while generated_tokens < max_tokens:
@@ -298,19 +381,36 @@ class Gemma4Model:
                 if generated_tokens >= max_tokens or pos >= self._max_ctx:
                     break
 
+                cur_tok = next_tok
                 t_dec0 = time.perf_counter()
-                if fast_greedy:
-                    assert isinstance(backend, NativeBackend)
-                    next_tok = backend.forward_argmax((next_tok,), pos)
-                else:
-                    assert sampler is not None
-                    logits = backend.forward((next_tok,), pos, compute_logits=True)
-                    assert logits is not None
-                    next_tok = sampler.sample(logits, recent_tokens)
+                try:
+                    if fast_greedy:
+                        assert isinstance(backend, NativeBackend)
+                        next_tok = backend.forward_argmax((cur_tok,), pos)
+                    else:
+                        assert sampler is not None
+                        logits = backend.forward((cur_tok,), pos, compute_logits=True)
+                        assert logits is not None
+                        allowed = (
+                            active_constraint.allowed_token_ids()
+                            if active_constraint is not None
+                            else None
+                        )
+                        next_tok = sampler.sample(
+                            logits, recent_tokens, allowed_tokens=allowed
+                        )
+                except BaseException:
+                    self._cached_tokens.clear()
+                    raise
                 decode_s += time.perf_counter() - t_dec0
                 decode_steps += 1
+                # cur_tok's K/V has now been written to the KV cache at `pos`.
+                self._cached_tokens.append(cur_tok)
                 pos += 1
                 self._pos = pos
+
+                if active_constraint is not None:
+                    active_constraint.advance(next_tok)
 
             tail = decoder.flush()
             if tail:
@@ -325,8 +425,9 @@ class Gemma4Model:
                 prefill_ms=prefill_ms,
                 decode_ms=decode_ms,
                 backend=backend.name,
-                prompt_tps=(n_prompt / prefill_s) if prefill_s > 0.0 else 0.0,
+                prompt_tps=(n_eval_prompt / prefill_s) if prefill_s > 0.0 and n_eval_prompt > 0 else 0.0,
                 decode_tps=(decode_steps / decode_s) if decode_s > 0.0 else 0.0,
+                cached_prompt_tokens=cached_prompt_tokens,
             )
 
     def generate(
@@ -336,6 +437,9 @@ class Gemma4Model:
         sampling: Optional[SamplingParams] = None,
         add_bos: bool = True,
         stop_on_eog: bool = True,
+        json_schema: Optional[dict[str, Any]] = None,
+        json_mode: bool = False,
+        constraint: Optional[TokenConstraint] = None,
     ) -> str:
         """Generate a complete string response for ``prompt``."""
         return "".join(
@@ -345,6 +449,9 @@ class Gemma4Model:
                 sampling=sampling,
                 add_bos=add_bos,
                 stop_on_eog=stop_on_eog,
+                json_schema=json_schema,
+                json_mode=json_mode,
+                constraint=constraint,
             )
         )
 
@@ -354,6 +461,9 @@ class Gemma4Model:
         max_tokens: int = 256,
         sampling: Optional[SamplingParams] = None,
         enable_thinking: bool = False,
+        json_schema: Optional[dict[str, Any]] = None,
+        json_mode: bool = False,
+        constraint: Optional[TokenConstraint] = None,
     ) -> Iterator[str]:
         """Format chat ``messages`` with the Gemma 4 template and stream the reply."""
         self._ensure_open()
@@ -368,6 +478,9 @@ class Gemma4Model:
             sampling=sampling,
             add_bos=True,
             stop_on_eog=True,
+            json_schema=json_schema,
+            json_mode=json_mode,
+            constraint=constraint,
         )
 
     def chat(
@@ -376,6 +489,9 @@ class Gemma4Model:
         max_tokens: int = 256,
         sampling: Optional[SamplingParams] = None,
         enable_thinking: bool = False,
+        json_schema: Optional[dict[str, Any]] = None,
+        json_mode: bool = False,
+        constraint: Optional[TokenConstraint] = None,
     ) -> str:
         """Format chat ``messages`` and return the complete assistant reply."""
         return "".join(
@@ -384,5 +500,8 @@ class Gemma4Model:
                 max_tokens=max_tokens,
                 sampling=sampling,
                 enable_thinking=enable_thinking,
+                json_schema=json_schema,
+                json_mode=json_mode,
+                constraint=constraint,
             )
         )
