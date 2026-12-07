@@ -5,6 +5,15 @@
 
 #if defined(__AVX512F__) || (defined(_MSC_VER) && defined(__AVX512F__))
 
+#if !defined(_MSC_VER) && !defined(_mm512_setr_epi16)
+#define _mm512_setr_epi16( \
+    e0,  e1,  e2,  e3,  e4,  e5,  e6,  e7,  e8,  e9,  e10, e11, e12, e13, e14, e15, \
+    e16, e17, e18, e19, e20, e21, e22, e23, e24, e25, e26, e27, e28, e29, e30, e31) \
+    _mm512_set_epi16( \
+    e31, e30, e29, e28, e27, e26, e25, e24, e23, e22, e21, e20, e19, e18, e17, e16, \
+    e15, e14, e13, e12, e11, e10, e9,  e8,  e7,  e6,  e5,  e4,  e3,  e2,  e1,  e0)
+#endif
+
 /* Streaming prefetch hint for large Q4_K / Q6_K weights (> L3 cache size).
  * _MM_HINT_NTA avoids evicting the 44 MB Q8_0 PLE weights & KV cache from 3D V-Cache. */
 #ifndef G4_PF_STREAM
