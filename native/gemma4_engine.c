@@ -11,12 +11,21 @@
   #endif
   #include <windows.h>
   #include <intrin.h>
+  #define G4_ATOMIC_I32 volatile long
+  G4_INLINE int g4_atomic_fetch_add(G4_ATOMIC_I32* p, int val) {
+      return (int)InterlockedExchangeAdd(p, (long)val);
+  }
 #else
   #include <fcntl.h>
   #include <unistd.h>
   #include <sys/stat.h>
   #include <sys/mman.h>
   #include <time.h>
+  #include <stdatomic.h>
+  #define G4_ATOMIC_I32 atomic_int
+  G4_INLINE int g4_atomic_fetch_add(G4_ATOMIC_I32* p, int val) {
+      return atomic_fetch_add_explicit(p, val, memory_order_relaxed);
+  }
   #if defined(__x86_64__) || defined(__i386__)
     #include <cpuid.h>
     #include <immintrin.h>
@@ -96,7 +105,7 @@ static void g4_init_global_kernels(void) {
     g4_cpuid_ex(info, 0, 0);
     int max_leaf = info[0];
 
-    int has_avx2 = 0, has_fma = 0, has_f16c = 0;
+    int has_avx2 = 0, has_avx_vnni = 0, has_fma = 0, has_f16c = 0;
     int has_avx512 = 0, has_avx512_vnni = 0;
 
     if (max_leaf >= 7) {
@@ -117,6 +126,11 @@ static void g4_init_global_kernels(void) {
 
             if (ymm_ok && ((l7[1] >> 5) & 1) && has_fma && has_f16c) {
                 has_avx2 = 1;
+                if (l7[0] >= 1) {
+                    int l7_1[4] = {0, 0, 0, 0};
+                    g4_cpuid_ex(l7_1, 7, 1);
+                    has_avx_vnni = (l7_1[0] >> 4) & 1; /* CPUID.07H.01H:EAX[4] = AVX-VNNI */
+                }
             }
             if (zmm_ok && has_fma && has_f16c &&
                 ((l7[1] >> 16) & 1) && /* AVX512F  */
@@ -135,6 +149,8 @@ static void g4_init_global_kernels(void) {
             g4_init_kernels_scalar(&g4_global_kernels);
         } else if (strcmp(force_isa, "AVX2") == 0 && has_avx2) {
             g4_init_kernels_avx2(&g4_global_kernels);
+        } else if (strcmp(force_isa, "AVX2_VNNI") == 0 && has_avx2 && has_avx_vnni) {
+            g4_init_kernels_avx2_vnni(&g4_global_kernels);
         } else if (strcmp(force_isa, "AVX512") == 0 && has_avx512) {
             g4_init_kernels_avx512(&g4_global_kernels, 0);
         } else if (strcmp(force_isa, "AVX512_VNNI") == 0 && has_avx512 && has_avx512_vnni) {
@@ -144,6 +160,8 @@ static void g4_init_global_kernels(void) {
         }
     } else if (has_avx512) {
         g4_init_kernels_avx512(&g4_global_kernels, has_avx512_vnni);
+    } else if (has_avx2 && has_avx_vnni) {
+        g4_init_kernels_avx2_vnni(&g4_global_kernels);
     } else if (has_avx2) {
         g4_init_kernels_avx2(&g4_global_kernels);
     } else {
@@ -167,6 +185,7 @@ typedef struct g4_matrix {
     int32_t     ne0; /* columns */
     int32_t     ne1; /* rows */
     size_t      row_bytes;
+    int32_t     owned; /* 1 if data was allocated via g4_aligned_alloc and must be freed */
 } g4_matrix;
 
 typedef struct g4_layer {
@@ -282,6 +301,8 @@ struct gemma4_ctx {
     g4_block_q8_K* q8k_qdim; /* [G4_MAX_BATCH * (max_q_dim / QK_K)] */
     g4_block_q8_K* q8k_ff;   /* [G4_MAX_BATCH * (max_n_ff / QK_K)] */
     g4_block_q8_0* q80_tmp;  /* [G4_MAX_BATCH * (max_n_ff / QK8_0)] */
+    g4_q8k_tile8*  t8_q4;    /* [(G4_MAX_BATCH / 8) * max_q8k_nb] */
+    g4_q8k_tile8*  t8_q6;    /* [(G4_MAX_BATCH / 8) * max_q8k_nb] */
 
     /* Last forward timing breakdown (ms) */
     double ms_attn;
@@ -384,6 +405,8 @@ static void g4_matmat_slice(
     const float* X_f32,
     const g4_block_q8_K* X_q8k,
     const g4_block_q8_0* X_q80,
+    const g4_q8k_tile8* T8_q4,
+    const g4_q8k_tile8* T8_q6,
     float* Y,
     int r0,
     int r1,
@@ -398,13 +421,36 @@ static void g4_matmat_slice(
     }
     switch (W->type) {
         case GEMMA4_TYPE_Q4_K:
+            if (T8_q4 != NULL && B >= 8 && k->matmat_q4_K_t8 != NULL) {
+                int n_tiles = B / 8;
+                int b_done  = n_tiles * 8;
+                k->matmat_q4_K_t8(W->data, T8_q4, Y, col, r0, r1, n_tiles, y_stride);
+                if (b_done < B) {
+                    k->matmat_q4_K(W->data, X_q8k + (size_t)b_done * (col / QK_K),
+                                   Y + (size_t)b_done * y_stride, col, r0, r1, B - b_done, col / QK_K, y_stride);
+                }
+                return;
+            }
             k->matmat_q4_K(W->data, X_q8k, Y, col, r0, r1, B, col / QK_K, y_stride);
             return;
         case GEMMA4_TYPE_Q5_K:
             k->matmat_q5_K(W->data, X_q8k, Y, col, r0, r1, B, col / QK_K, y_stride);
             return;
         case GEMMA4_TYPE_Q6_K:
+            if (T8_q6 != NULL && B >= 8 && k->matmat_q6_K_t8 != NULL) {
+                int n_tiles = B / 8;
+                int b_done  = n_tiles * 8;
+                k->matmat_q6_K_t8(W->data, T8_q6, Y, col, r0, r1, n_tiles, y_stride);
+                if (b_done < B) {
+                    k->matmat_q6_K(W->data, X_q8k + (size_t)b_done * (col / QK_K),
+                                   Y + (size_t)b_done * y_stride, col, r0, r1, B - b_done, col / QK_K, y_stride);
+                }
+                return;
+            }
             k->matmat_q6_K(W->data, X_q8k, Y, col, r0, r1, B, col / QK_K, y_stride);
+            return;
+        case GEMMA4_TYPE_Q8_0:
+            k->matmat_q8_0(W->data, X_q80, Y, col, r0, r1, B, col / QK8_0, y_stride);
             return;
         default:
             for (int b = 0; b < B; ++b) {
@@ -432,81 +478,103 @@ G4_INLINE void g4_split_rows(int total, int align, int tid, int nt, int* r0, int
 }
 
 /* =========================================================================
- * Parallel Task Workers
+ * Parallel Task Workers (Dynamic Work-Stealing for Hybrid P+E & Symmetric CPUs)
  * ========================================================================= */
 
-/* Task 1: Generic single-matrix matvec/matmat */
+/* Task 1: Generic single-matrix matvec/matmat (dynamic row chunking) */
 typedef struct {
     const gemma4_kernels* k;
     const g4_matrix*      W;
     const float*          X_f32;
     const g4_block_q8_K*  X_q8k;
     const g4_block_q8_0*  X_q80;
+    const g4_q8k_tile8*   T8_q4;
+    const g4_q8k_tile8*   T8_q6;
     float*                Y;
     int                   B;
     int                   y_stride;
+    int                   chunk;
+    G4_ALIGN(64) G4_ATOMIC_I32 next_row;
 } g4_mm_task;
 
 static void g4_run_mm_task(int tid, int nt, void* arg) {
+    (void)tid; (void)nt;
     g4_mm_task* t = (g4_mm_task*)arg;
-    int r0, r1;
-    g4_split_rows(t->W->ne1, 4, tid, nt, &r0, &r1);
-    g4_matmat_slice(t->k, t->W, t->X_f32, t->X_q8k, t->X_q80, t->Y, r0, r1, t->B, t->y_stride);
+    const int total = t->W->ne1;
+    const int chunk = t->chunk;
+    for (;;) {
+        int r0 = g4_atomic_fetch_add(&t->next_row, chunk);
+        if (r0 >= total) break;
+        int r1 = r0 + chunk;
+        if (r1 > total) r1 = total;
+        g4_matmat_slice(t->k, t->W, t->X_f32, t->X_q8k, t->X_q80, t->T8_q4, t->T8_q6, t->Y, r0, r1, t->B, t->y_stride);
+    }
 }
 
-/* Task 2: Fused Q + K + V projection (single dispatch!) */
+/* Task 2: Fused Q + K + V projection (single dispatch, dynamic row chunking) */
 typedef struct {
     const gemma4_kernels* k;
     const g4_layer*       L;
     const float*          X_f32;
     const g4_block_q8_K*  X_q8k;
     const g4_block_q8_0*  X_q80;
+    const g4_q8k_tile8*   T8_q4;
+    const g4_q8k_tile8*   T8_q6;
     float*                Q;
     float*                K;
     float*                V;
     int                   B;
     int                   q_dim;
     int                   kv_dim;
+    G4_ALIGN(64) G4_ATOMIC_I32 next_row;
 } g4_qkv_task;
 
 static void g4_run_qkv_task(int tid, int nt, void* arg) {
+    (void)tid; (void)nt;
     g4_qkv_task* t = (g4_qkv_task*)arg;
     const g4_layer* L = t->L;
     const int q_dim = t->q_dim;
     const int k_dim = L->has_kv ? t->kv_dim : 0;
     const int v_dim = (L->has_kv && L->has_v) ? t->kv_dim : 0;
     const int total = q_dim + k_dim + v_dim;
+    const int chunk = 64;
 
-    int s0, s1;
-    g4_split_rows(total, 4, tid, nt, &s0, &s1);
+    for (;;) {
+        int s0 = g4_atomic_fetch_add(&t->next_row, chunk);
+        if (s0 >= total) break;
+        int s1 = s0 + chunk;
+        if (s1 > total) s1 = total;
 
-    /* Q range: [0, q_dim) */
-    if (s0 < q_dim) {
-        int qr0 = s0;
-        int qr1 = s1 < q_dim ? s1 : q_dim;
-        g4_matmat_slice(t->k, &L->attn_q, t->X_f32, t->X_q8k, t->X_q80, t->Q, qr0, qr1, t->B, q_dim);
-    }
-    /* K range: [q_dim, q_dim + k_dim) */
-    if (k_dim > 0 && s1 > q_dim && s0 < q_dim + k_dim) {
-        int kr0 = s0 > q_dim ? (s0 - q_dim) : 0;
-        int kr1 = (s1 < q_dim + k_dim ? s1 : (q_dim + k_dim)) - q_dim;
-        g4_matmat_slice(t->k, &L->attn_k, t->X_f32, t->X_q8k, t->X_q80, t->K, kr0, kr1, t->B, t->kv_dim);
-    }
-    /* V range: [q_dim + k_dim, total) */
-    if (v_dim > 0 && s1 > q_dim + k_dim) {
-        int vr0 = s0 > (q_dim + k_dim) ? (s0 - q_dim - k_dim) : 0;
-        int vr1 = s1 - q_dim - k_dim;
-        g4_matmat_slice(t->k, &L->attn_v, t->X_f32, t->X_q8k, t->X_q80, t->V, vr0, vr1, t->B, t->kv_dim);
+        /* Q range: [0, q_dim) */
+        if (s0 < q_dim) {
+            int qr0 = s0;
+            int qr1 = s1 < q_dim ? s1 : q_dim;
+            g4_matmat_slice(t->k, &L->attn_q, t->X_f32, t->X_q8k, t->X_q80, t->T8_q4, t->T8_q6, t->Q, qr0, qr1, t->B, q_dim);
+        }
+        /* K range: [q_dim, q_dim + k_dim) */
+        if (k_dim > 0 && s1 > q_dim && s0 < q_dim + k_dim) {
+            int kr0 = s0 > q_dim ? (s0 - q_dim) : 0;
+            int kr1 = (s1 < q_dim + k_dim ? s1 : (q_dim + k_dim)) - q_dim;
+            g4_matmat_slice(t->k, &L->attn_k, t->X_f32, t->X_q8k, t->X_q80, t->T8_q4, t->T8_q6, t->K, kr0, kr1, t->B, t->kv_dim);
+        }
+        /* V range: [q_dim + k_dim, total) */
+        if (v_dim > 0 && s1 > q_dim + k_dim) {
+            int vr0 = s0 > (q_dim + k_dim) ? (s0 - q_dim - k_dim) : 0;
+            int vr1 = s1 - q_dim - k_dim;
+            g4_matmat_slice(t->k, &L->attn_v, t->X_f32, t->X_q8k, t->X_q80, t->T8_q4, t->T8_q6, t->V, vr0, vr1, t->B, t->kv_dim);
+        }
     }
 }
 
-/* Task 3: Fused Gate + Up + GeGLU + Inline Q8_K/Q8_0 Quantization! */
+/* Task 3: Fused Gate + Up + Vectorized GeGLU + Inline Q8_K/Q8_0 Quantization! */
 typedef struct {
     const gemma4_kernels* k;
     const g4_layer*       L;
     const float*          X_f32;
     const g4_block_q8_K*  X_q8k;
     const g4_block_q8_0*  X_q80;
+    const g4_q8k_tile8*   T8_q4;
+    const g4_q8k_tile8*   T8_q6;
     float*                gate_buf;
     float*                up_buf;
     g4_block_q8_K*        out_q8k;
@@ -515,61 +583,67 @@ typedef struct {
     int                   n_ff;
     int                   quant_inline_q8k;
     int                   quant_inline_q80;
+    G4_ALIGN(64) G4_ATOMIC_I32 next_row;
 } g4_ffn_gu_task;
 
 static void g4_run_ffn_gu_task(int tid, int nt, void* arg) {
+    (void)tid; (void)nt;
     g4_ffn_gu_task* t = (g4_ffn_gu_task*)arg;
-    const int align = t->quant_inline_q8k ? QK_K : (t->quant_inline_q80 ? QK8_0 : 4);
-    int r0, r1;
-    g4_split_rows(t->n_ff, align, tid, nt, &r0, &r1);
-    if (r0 >= r1) return;
+    const int chunk = t->quant_inline_q8k ? QK_K : 64;
+    const int n_ff  = t->n_ff;
 
-    g4_matmat_slice(t->k, &t->L->ffn_gate, t->X_f32, t->X_q8k, t->X_q80, t->gate_buf, r0, r1, t->B, t->n_ff);
-    g4_matmat_slice(t->k, &t->L->ffn_up,   t->X_f32, t->X_q8k, t->X_q80, t->up_buf,   r0, r1, t->B, t->n_ff);
+    for (;;) {
+        int r0 = g4_atomic_fetch_add(&t->next_row, chunk);
+        if (r0 >= n_ff) break;
+        int r1 = r0 + chunk;
+        if (r1 > n_ff) r1 = n_ff;
 
-    for (int b = 0; b < t->B; ++b) {
-        float* gb = t->gate_buf + (size_t)b * t->n_ff;
-        const float* ub = t->up_buf + (size_t)b * t->n_ff;
-        for (int j = r0; j < r1; ++j) {
-            gb[j] = g4_gelu_tanh_scalar(gb[j]) * ub[j];
-        }
-        if (t->quant_inline_q8k) {
-            t->k->quantize_q8_K(gb + r0, t->out_q8k + (size_t)b * (t->n_ff / QK_K) + (r0 / QK_K), r1 - r0);
-        } else if (t->quant_inline_q80) {
-            t->k->quantize_q8_0(gb + r0, t->out_q80 + (size_t)b * (t->n_ff / QK8_0) + (r0 / QK8_0), r1 - r0);
+        g4_matmat_slice(t->k, &t->L->ffn_gate, t->X_f32, t->X_q8k, t->X_q80, t->T8_q4, t->T8_q6, t->gate_buf, r0, r1, t->B, n_ff);
+        g4_matmat_slice(t->k, &t->L->ffn_up,   t->X_f32, t->X_q8k, t->X_q80, t->T8_q4, t->T8_q6, t->up_buf,   r0, r1, t->B, n_ff);
+
+        for (int b = 0; b < t->B; ++b) {
+            float* gb = t->gate_buf + (size_t)b * n_ff;
+            const float* ub = t->up_buf + (size_t)b * n_ff;
+            t->k->geglu_mul(gb + r0, ub + r0, r1 - r0);
+            if (t->quant_inline_q8k) {
+                t->k->quantize_q8_K(gb + r0, t->out_q8k + (size_t)b * (n_ff / QK_K) + (r0 / QK_K), r1 - r0);
+            } else if (t->quant_inline_q80) {
+                t->k->quantize_q8_0(gb + r0, t->out_q80 + (size_t)b * (n_ff / QK8_0) + (r0 / QK8_0), r1 - r0);
+            }
         }
     }
 }
 
-/* Task 4: Fused PLE model projection + per-layer RMSNorm + E_ple add */
+/* Task 4: Fused PLE model projection + per-layer RMSNorm + E_ple add (dynamic per-layer) */
 typedef struct {
     const gemma4_ctx*     ctx;
     const float*          X_f32;
     const g4_block_q8_K*  X_q8k;
     const g4_block_q8_0*  X_q80;
+    const g4_q8k_tile8*   T8_q4;
+    const g4_q8k_tile8*   T8_q6;
     const float*          ple_tok; /* [B, n_layer, d_ple] */
     float*                ple_out; /* [B, n_layer, d_ple] */
     int                   B;
+    G4_ALIGN(64) G4_ATOMIC_I32 next_layer;
 } g4_ple_proj_task;
 
 static void g4_run_ple_proj_task(int tid, int nt, void* arg) {
+    (void)tid; (void)nt;
     g4_ple_proj_task* t = (g4_ple_proj_task*)arg;
     const gemma4_ctx* ctx = t->ctx;
     const int d_ple   = ctx->n_embd_per_layer;
     const int n_layer = ctx->n_layer;
     const int stride  = n_layer * d_ple;
 
-    /* Partition by whole layers so each thread finishes full RMSNorm + add per layer */
-    int l0 = (n_layer * tid) / nt;
-    int l1 = (n_layer * (tid + 1)) / nt;
-    if (l0 >= l1) return;
+    for (;;) {
+        int il = g4_atomic_fetch_add(&t->next_layer, 1);
+        if (il >= n_layer) break;
+        int r0 = il * d_ple;
+        int r1 = r0 + d_ple;
+        g4_matmat_slice(&ctx->k, &ctx->per_layer_model_proj, t->X_f32, t->X_q8k, t->X_q80, t->T8_q4, t->T8_q6, t->ple_out, r0, r1, t->B, stride);
 
-    int r0 = l0 * d_ple;
-    int r1 = l1 * d_ple;
-    g4_matmat_slice(&ctx->k, &ctx->per_layer_model_proj, t->X_f32, t->X_q8k, t->X_q80, t->ple_out, r0, r1, t->B, stride);
-
-    for (int b = 0; b < t->B; ++b) {
-        for (int il = l0; il < l1; ++il) {
+        for (int b = 0; b < t->B; ++b) {
             float* p = t->ple_out + (size_t)b * stride + (size_t)il * d_ple;
             const float* e = t->ple_tok + (size_t)b * stride + (size_t)il * d_ple;
             ctx->k.rmsnorm(p, p, ctx->per_layer_proj_norm_scaled, d_ple, ctx->ple_proj_eps);
@@ -578,34 +652,38 @@ static void g4_run_ple_proj_task(int tid, int nt, void* arg) {
     }
 }
 
-/* Task 5: Parallel Multi-Head Attention (for longer contexts) */
+/* Task 5: Parallel Multi-Head Attention (single token & batched prefill) */
 typedef struct {
     const gemma4_kernels* k;
-    const float*          Q;        /* [n_head, head_dim] */
+    const float*          Q;        /* [B, n_head, head_dim] */
     const float*          K_cache;  /* [n_head_kv, kv_cap, head_dim] */
     const float*          V_cache;  /* [n_head_kv, kv_cap, head_dim] */
-    float*                out;      /* [n_head, head_dim] */
-    float*                scores;   /* [n_head, kv_cap] */
+    float*                out;      /* [B, n_head, head_dim] */
+    float*                scores;   /* [max(n_threads, n_head), kv_cap] */
     int                   n_head;
     int                   n_head_kv;
     int                   head_dim;
     int                   kv_cap;
     int                   kv_len;
+    int                   B;
+    int                   pos_start;
+    int                   is_swa;
+    G4_ALIGN(64) G4_ATOMIC_I32 next_item;
 } g4_attn_task;
 
-static void g4_attn_single_head(const g4_attn_task* t, int qh) {
-    const int head_dim = t->head_dim;
-    const int kv_len   = t->kv_len;
-    const int kv_h     = qh / (t->n_head / t->n_head_kv);
-    const float* q     = t->Q + (size_t)qh * head_dim;
-    const float* kc    = t->K_cache + (size_t)kv_h * t->kv_cap * head_dim;
-    const float* vc    = t->V_cache + (size_t)kv_h * t->kv_cap * head_dim;
-    float* sc          = t->scores + (size_t)qh * t->kv_cap;
-    float* oh          = t->out + (size_t)qh * head_dim;
-
+static void g4_attn_one(
+    const gemma4_kernels* k,
+    const float* q,
+    const float* kc,
+    const float* vc,
+    float* oh,
+    float* sc,
+    int head_dim,
+    int kv_len
+) {
     float max_s = -FLT_MAX;
     for (int p = 0; p < kv_len; ++p) {
-        float s = t->k->dot_f32(q, kc + (size_t)p * head_dim, head_dim);
+        float s = k->dot_f32(q, kc + (size_t)p * head_dim, head_dim);
         sc[p] = s;
         if (s > max_s) max_s = s;
     }
@@ -620,8 +698,23 @@ static void g4_attn_single_head(const g4_attn_task* t, int qh) {
 
     memset(oh, 0, (size_t)head_dim * sizeof(float));
     for (int p = 0; p < kv_len; ++p) {
-        t->k->axpy_f32(oh, vc + (size_t)p * head_dim, sc[p] * inv_sum, head_dim);
+        k->axpy_f32(oh, vc + (size_t)p * head_dim, sc[p] * inv_sum, head_dim);
     }
+}
+
+static void g4_attn_single_head(const g4_attn_task* t, int qh) {
+    const int head_dim = t->head_dim;
+    const int kv_h     = qh / (t->n_head / t->n_head_kv);
+    g4_attn_one(
+        t->k,
+        t->Q + (size_t)qh * head_dim,
+        t->K_cache + (size_t)kv_h * t->kv_cap * head_dim,
+        t->V_cache + (size_t)kv_h * t->kv_cap * head_dim,
+        t->out + (size_t)qh * head_dim,
+        t->scores + (size_t)qh * t->kv_cap,
+        head_dim,
+        t->kv_len
+    );
 }
 
 static void g4_run_attn_task(int tid, int nt, void* arg) {
@@ -631,7 +724,38 @@ static void g4_run_attn_task(int tid, int nt, void* arg) {
     }
 }
 
-/* Task 6: Parallel LM Head + Inline Softcapping + Optional Per-Thread Argmax */
+static void g4_run_attn_batch_task(int tid, int nt, void* arg) {
+    (void)nt;
+    g4_attn_task* t = (g4_attn_task*)arg;
+    const int n_head   = t->n_head;
+    const int head_dim = t->head_dim;
+    const int q_dim    = n_head * head_dim;
+    const int group    = n_head / t->n_head_kv;
+    const int total    = t->B * n_head;
+    float* sc          = t->scores + (size_t)tid * t->kv_cap;
+
+    for (;;) {
+        int idx = g4_atomic_fetch_add(&t->next_item, 1);
+        if (idx >= total) break;
+        const int b   = idx / n_head;
+        const int qh  = idx % n_head;
+        const int pos = t->pos_start + b;
+        const int kv_len = t->is_swa ? ((pos + 1 < t->kv_cap) ? (pos + 1) : t->kv_cap) : (pos + 1);
+        const int kv_h = qh / group;
+        g4_attn_one(
+            t->k,
+            t->Q + (size_t)b * q_dim + (size_t)qh * head_dim,
+            t->K_cache + (size_t)kv_h * t->kv_cap * head_dim,
+            t->V_cache + (size_t)kv_h * t->kv_cap * head_dim,
+            t->out + (size_t)b * q_dim + (size_t)qh * head_dim,
+            sc,
+            head_dim,
+            kv_len
+        );
+    }
+}
+
+/* Task 6: Parallel LM Head + Optional Vectorized Softcap + Per-Thread Argmax (dynamic chunking) */
 typedef struct {
     const gemma4_kernels* k;
     const g4_matrix*      W;
@@ -641,42 +765,186 @@ typedef struct {
     float*                logits;
     float                 softcap;
     int                   find_argmax;
-    int32_t               best_idx[128];
-    float                 best_val[128];
+    int                   skip_softcap;
+    G4_ALIGN(64) G4_ATOMIC_I32 next_row;
+    G4_ALIGN(64) int32_t       best_idx[128];
+    G4_ALIGN(64) float         best_val[128];
 } g4_lmhead_task;
 
 static void g4_run_lmhead_task(int tid, int nt, void* arg) {
+    (void)nt;
     g4_lmhead_task* t = (g4_lmhead_task*)arg;
-    int r0, r1;
-    g4_split_rows(t->W->ne1, 4, tid, nt, &r0, &r1);
-    if (r0 >= r1) {
-        t->best_idx[tid] = 0;
-        t->best_val[tid] = -FLT_MAX;
-        return;
-    }
-
-    g4_matvec_slice(t->k, t->W, t->x_f32, t->x_q8k, t->x_q80, t->logits, r0, r1);
-
+    const int total = t->W->ne1;
+    const int chunk = 2048;
     const float cap = t->softcap;
-    if (cap != 0.0f) {
-        const float inv_cap = 1.0f / cap;
-        for (int r = r0; r < r1; ++r) {
-            t->logits[r] = cap * tanhf(t->logits[r] * inv_cap);
+    const int do_softcap = (cap != 0.0f && !t->skip_softcap);
+
+    int32_t bi = 0;
+    float   bv = -FLT_MAX;
+
+    for (;;) {
+        int r0 = g4_atomic_fetch_add(&t->next_row, chunk);
+        if (r0 >= total) break;
+        int r1 = r0 + chunk;
+        if (r1 > total) r1 = total;
+
+        g4_matvec_slice(t->k, t->W, t->x_f32, t->x_q8k, t->x_q80, t->logits, r0, r1);
+
+        if (do_softcap) {
+            t->k->softcap_tanh(t->logits + r0, r1 - r0, cap);
+        }
+
+        if (t->find_argmax) {
+            for (int r = r0; r < r1; ++r) {
+                float v = t->logits[r];
+                if (v > bv) {
+                    bv = v;
+                    bi = r;
+                }
+            }
         }
     }
 
     if (t->find_argmax) {
-        int32_t bi = r0;
-        float   bv = t->logits[r0];
-        for (int r = r0 + 1; r < r1; ++r) {
-            if (t->logits[r] > bv) {
-                bv = t->logits[r];
-                bi = r;
-            }
-        }
         t->best_idx[tid] = bi;
         t->best_val[tid] = bv;
     }
+}
+
+/* Task 7: Parallel Load-Time Q8_0 Compression of Uncompressed PLE Weights */
+typedef struct {
+    g4_matrix*     mat;
+    const uint8_t* src;
+    int32_t        src_type;
+    size_t         src_rb;
+    g4_block_q8_0* dst;
+    int32_t        ne0;
+    int32_t        nb;
+    int32_t        row_start;
+    int32_t        row_end;
+} g4_ple_quant_job;
+
+typedef struct {
+    const gemma4_kernels* k;
+    g4_ple_quant_job*     jobs;
+    int                   n_jobs;
+    int                   total_rows;
+    G4_ALIGN(64) G4_ATOMIC_I32 next_row;
+} g4_ple_quant_task;
+
+static void g4_run_ple_quant_task(int tid, int nt, void* arg) {
+    (void)tid; (void)nt;
+    g4_ple_quant_task* t = (g4_ple_quant_task*)arg;
+    const int chunk = 64;
+    float stack_buf[4096];
+    float* heap_buf = NULL;
+    int heap_cap = 0;
+
+    for (;;) {
+        int g0 = g4_atomic_fetch_add(&t->next_row, chunk);
+        if (g0 >= t->total_rows) break;
+        int g1 = g0 + chunk;
+        if (g1 > t->total_rows) g1 = t->total_rows;
+
+        int cur = g0;
+        int j = 0;
+        while (cur < g1) {
+            while (j < t->n_jobs && cur >= t->jobs[j].row_end) ++j;
+            if (j >= t->n_jobs) break;
+            const g4_ple_quant_job* job = &t->jobs[j];
+            int end = g1 < job->row_end ? g1 : job->row_end;
+            int r0  = cur - job->row_start;
+            int r1  = end - job->row_start;
+
+            if (job->src_type == GEMMA4_TYPE_F32) {
+                for (int r = r0; r < r1; ++r) {
+                    const float* sr = (const float*)(job->src + (size_t)r * job->src_rb);
+                    t->k->quantize_q8_0(sr, job->dst + (size_t)r * job->nb, job->ne0);
+                }
+            } else {
+                float* tmp = stack_buf;
+                if (job->ne0 > 4096) {
+                    if (job->ne0 > heap_cap) {
+                        free(heap_buf);
+                        heap_buf = (float*)malloc((size_t)job->ne0 * sizeof(float));
+                        heap_cap = heap_buf ? job->ne0 : 0;
+                    }
+                    tmp = heap_buf;
+                }
+                if (tmp) {
+                    for (int r = r0; r < r1; ++r) {
+                        const void* sr = job->src + (size_t)r * job->src_rb;
+                        g4_dequantize_row(job->src_type, sr, tmp, job->ne0);
+                        t->k->quantize_q8_0(tmp, job->dst + (size_t)r * job->nb, job->ne0);
+                    }
+                }
+            }
+            cur = end;
+        }
+    }
+    free(heap_buf);
+}
+
+static void g4_compress_ple_weights_q8_0(gemma4_ctx* ctx) {
+    if (ctx->n_embd_per_layer <= 0) return;
+
+    int max_jobs = 1 + 2 * ctx->n_layer;
+    g4_ple_quant_job* jobs = (g4_ple_quant_job*)calloc((size_t)max_jobs, sizeof(g4_ple_quant_job));
+    if (!jobs) return;
+
+    int n_jobs = 0;
+    int total_rows = 0;
+
+    /* Helper macro to enqueue an uncompressed PLE matrix */
+    #define G4_TRY_ENQUEUE_PLE(mat_ptr) do { \
+        g4_matrix* m_ = (mat_ptr); \
+        if (m_->data && m_->ne0 > 0 && m_->ne1 > 0 && (m_->ne0 % QK8_0) == 0 && \
+            (m_->type == GEMMA4_TYPE_F32 || m_->type == GEMMA4_TYPE_BF16 || m_->type == GEMMA4_TYPE_F16)) { \
+            int nb_ = m_->ne0 / QK8_0; \
+            size_t bytes_ = (size_t)m_->ne1 * (size_t)nb_ * sizeof(g4_block_q8_0); \
+            g4_block_q8_0* dst_ = (g4_block_q8_0*)g4_aligned_alloc(64, bytes_); \
+            if (dst_) { \
+                jobs[n_jobs].mat       = m_; \
+                jobs[n_jobs].src       = (const uint8_t*)m_->data; \
+                jobs[n_jobs].src_type  = m_->type; \
+                jobs[n_jobs].src_rb    = m_->row_bytes; \
+                jobs[n_jobs].dst       = dst_; \
+                jobs[n_jobs].ne0       = m_->ne0; \
+                jobs[n_jobs].nb        = nb_; \
+                jobs[n_jobs].row_start = total_rows; \
+                total_rows            += m_->ne1; \
+                jobs[n_jobs].row_end   = total_rows; \
+                n_jobs++; \
+            } \
+        } \
+    } while (0)
+
+    G4_TRY_ENQUEUE_PLE(&ctx->per_layer_model_proj);
+    for (int il = 0; il < ctx->n_layer; ++il) {
+        G4_TRY_ENQUEUE_PLE(&ctx->layers[il].ple_inp_gate);
+        G4_TRY_ENQUEUE_PLE(&ctx->layers[il].ple_proj);
+    }
+    #undef G4_TRY_ENQUEUE_PLE
+
+    if (n_jobs > 0) {
+        g4_ple_quant_task task;
+        memset(&task, 0, sizeof(task));
+        task.k          = &ctx->k;
+        task.jobs       = jobs;
+        task.n_jobs     = n_jobs;
+        task.total_rows = total_rows;
+        g4_pool_run(ctx->pool, g4_run_ple_quant_task, &task);
+
+        for (int j = 0; j < n_jobs; ++j) {
+            g4_matrix* m = jobs[j].mat;
+            m->data      = jobs[j].dst;
+            m->type      = GEMMA4_TYPE_Q8_0;
+            m->row_bytes = (size_t)jobs[j].nb * sizeof(g4_block_q8_0);
+            m->owned     = 1;
+        }
+    }
+
+    free(jobs);
 }
 
 /* =========================================================================
@@ -1005,7 +1273,8 @@ GEMMA4_API gemma4_ctx* gemma4_create(
     ctx->gate_buf     = (float*)g4_aligned_alloc(64, (size_t)G4_MAX_BATCH * ctx->max_n_ff * sizeof(float));
     ctx->up_buf       = (float*)g4_aligned_alloc(64, (size_t)G4_MAX_BATCH * ctx->max_n_ff * sizeof(float));
     ctx->ffn_out_buf  = (float*)g4_aligned_alloc(64, (size_t)G4_MAX_BATCH * ctx->n_embd * sizeof(float));
-    ctx->scores_buf   = (float*)g4_aligned_alloc(64, (size_t)ctx->max_n_head * ctx->max_ctx * sizeof(float));
+    int scores_slots = n_threads > ctx->max_n_head ? n_threads : ctx->max_n_head;
+    ctx->scores_buf   = (float*)g4_aligned_alloc(64, (size_t)scores_slots * ctx->max_ctx * sizeof(float));
     ctx->logits_buf   = (float*)g4_aligned_alloc(64, (size_t)ctx->n_vocab * sizeof(float));
 
     if (ctx->n_embd_per_layer > 0) {
@@ -1021,6 +1290,7 @@ GEMMA4_API gemma4_ctx* gemma4_create(
     int q8k_ff_nb   = (ctx->max_n_ff + QK_K - 1) / QK_K;
     int max_dim     = ctx->max_n_ff > ctx->max_q_dim ? ctx->max_n_ff : ctx->max_q_dim;
     if (ctx->n_embd > max_dim) max_dim = ctx->n_embd;
+    if (ctx->n_embd_per_layer > max_dim) max_dim = ctx->n_embd_per_layer;
     int q80_nb      = (max_dim + QK8_0 - 1) / QK8_0;
 
     ctx->q8k_embd = (g4_block_q8_K*)g4_aligned_alloc(64, (size_t)G4_MAX_BATCH * q8k_embd_nb * sizeof(g4_block_q8_K));
@@ -1028,10 +1298,16 @@ GEMMA4_API gemma4_ctx* gemma4_create(
     ctx->q8k_ff   = (g4_block_q8_K*)g4_aligned_alloc(64, (size_t)G4_MAX_BATCH * q8k_ff_nb * sizeof(g4_block_q8_K));
     ctx->q80_tmp  = (g4_block_q8_0*)g4_aligned_alloc(64, (size_t)G4_MAX_BATCH * q80_nb * sizeof(g4_block_q8_0));
 
+    int max_q8k_nb = q8k_ff_nb > q8k_qdim_nb ? q8k_ff_nb : q8k_qdim_nb;
+    if (q8k_embd_nb > max_q8k_nb) max_q8k_nb = q8k_embd_nb;
+    ctx->t8_q4 = (g4_q8k_tile8*)g4_aligned_alloc(64, (size_t)(G4_MAX_BATCH / 8) * max_q8k_nb * sizeof(g4_q8k_tile8));
+    ctx->t8_q6 = (g4_q8k_tile8*)g4_aligned_alloc(64, (size_t)(G4_MAX_BATCH / 8) * max_q8k_nb * sizeof(g4_q8k_tile8));
+
     if (!ctx->x_buf || !ctx->u_buf || !ctx->a_buf || !ctx->o_buf || !ctx->q_buf ||
         !ctx->k_buf || !ctx->v_buf || !ctx->attn_out_buf || !ctx->gate_buf ||
         !ctx->up_buf || !ctx->ffn_out_buf || !ctx->scores_buf || !ctx->logits_buf ||
-        !ctx->q8k_embd || !ctx->q8k_qdim || !ctx->q8k_ff || !ctx->q80_tmp) {
+        !ctx->q8k_embd || !ctx->q8k_qdim || !ctx->q8k_ff || !ctx->q80_tmp ||
+        !ctx->t8_q4 || !ctx->t8_q6) {
         g4_set_error("OOM allocating workspace buffers");
         goto fail;
     }
@@ -1041,6 +1317,9 @@ GEMMA4_API gemma4_ctx* gemma4_create(
         g4_set_error("Failed to create thread pool");
         goto fail;
     }
+
+    /* Compress uncompressed F32/BF16/F16 PLE weights to Q8_0 in parallel (~137.6 MB -> 43.8 MB) */
+    g4_compress_ple_weights_q8_0(ctx);
 
     return ctx;
 
@@ -1065,10 +1344,13 @@ GEMMA4_API void gemma4_free(gemma4_ctx* ctx) {
             g4_aligned_free(L->ple_post_norm);
             g4_aligned_free(L->k_cache);
             g4_aligned_free(L->v_cache);
+            if (L->ple_inp_gate.owned) g4_aligned_free((void*)L->ple_inp_gate.data);
+            if (L->ple_proj.owned)     g4_aligned_free((void*)L->ple_proj.data);
         }
         free(ctx->layers);
     }
 
+    if (ctx->per_layer_model_proj.owned) g4_aligned_free((void*)ctx->per_layer_model_proj.data);
     g4_aligned_free(ctx->output_norm);
     g4_aligned_free(ctx->per_layer_proj_norm_scaled);
     g4_aligned_free(ctx->inv_freq_swa);
@@ -1095,6 +1377,8 @@ GEMMA4_API void gemma4_free(gemma4_ctx* ctx) {
     g4_aligned_free(ctx->q8k_qdim);
     g4_aligned_free(ctx->q8k_ff);
     g4_aligned_free(ctx->q80_tmp);
+    g4_aligned_free(ctx->t8_q4);
+    g4_aligned_free(ctx->t8_q6);
 
 #if defined(_WIN32) || defined(_WIN64)
     if (ctx->mmap_base) UnmapViewOfFile(ctx->mmap_base);
@@ -1144,18 +1428,31 @@ static void g4_run_layer_batch(
                        L->attn_norm, n_embd, eps);
     }
 
-    /* 2. Fused Q + K + V projection */
-    int need_q8k = g4_is_kquant(L->attn_q.type) ||
-                   (L->has_kv && (g4_is_kquant(L->attn_k.type) || (L->has_v && g4_is_kquant(L->attn_v.type))));
-    int need_q80 = g4_is_q80_quant(L->attn_q.type) ||
-                   (L->has_kv && (g4_is_q80_quant(L->attn_k.type) || (L->has_v && g4_is_q80_quant(L->attn_v.type))));
-    g4_prepare_x_quant(&ctx->k, need_q8k, need_q80, ctx->u_buf, ctx->q8k_embd, ctx->q80_tmp, n_embd, B);
+    const int can_t8 = (B >= 8 && ctx->k.pack_q8k_tile8 != NULL);
 
+    /* 2. Fused Q + K + V projection */
     {
-        g4_qkv_task task = {
-            &ctx->k, L, ctx->u_buf, ctx->q8k_embd, ctx->q80_tmp,
-            ctx->q_buf, ctx->k_buf, ctx->v_buf, B, q_dim, kv_dim
-        };
+        int need_q8k = g4_is_kquant(L->attn_q.type) ||
+                       (L->has_kv && (g4_is_kquant(L->attn_k.type) || (L->has_v && g4_is_kquant(L->attn_v.type))));
+        int need_q80 = g4_is_q80_quant(L->attn_q.type) ||
+                       (L->has_kv && (g4_is_q80_quant(L->attn_k.type) || (L->has_v && g4_is_q80_quant(L->attn_v.type))));
+        g4_prepare_x_quant(&ctx->k, need_q8k, need_q80, ctx->u_buf, ctx->q8k_embd, ctx->q80_tmp, n_embd, B);
+
+        int need_t8_q4 = can_t8 && (L->attn_q.type == GEMMA4_TYPE_Q4_K ||
+                                    (L->has_kv && (L->attn_k.type == GEMMA4_TYPE_Q4_K || (L->has_v && L->attn_v.type == GEMMA4_TYPE_Q4_K))));
+        int need_t8_q6 = can_t8 && (L->attn_q.type == GEMMA4_TYPE_Q6_K ||
+                                    (L->has_kv && (L->attn_k.type == GEMMA4_TYPE_Q6_K || (L->has_v && L->attn_v.type == GEMMA4_TYPE_Q6_K))));
+        if (need_t8_q4) ctx->k.pack_q8k_tile8(ctx->q8k_embd, ctx->t8_q4, n_embd / QK_K, B, 1);
+        if (need_t8_q6) ctx->k.pack_q8k_tile8(ctx->q8k_embd, ctx->t8_q6, n_embd / QK_K, B, 0);
+
+        g4_qkv_task task;
+        task.k = &ctx->k; task.L = L;
+        task.X_f32 = ctx->u_buf; task.X_q8k = ctx->q8k_embd; task.X_q80 = ctx->q80_tmp;
+        task.T8_q4 = need_t8_q4 ? ctx->t8_q4 : NULL;
+        task.T8_q6 = need_t8_q6 ? ctx->t8_q6 : NULL;
+        task.Q = ctx->q_buf; task.K = ctx->k_buf; task.V = ctx->v_buf;
+        task.B = B; task.q_dim = q_dim; task.kv_dim = kv_dim;
+        task.next_row = 0;
         g4_pool_run(ctx->pool, g4_run_qkv_task, &task);
     }
 
@@ -1164,6 +1461,8 @@ static void g4_run_layer_batch(
     const float* inv_freq = L->is_swa ? ctx->inv_freq_swa : ctx->inv_freq_full;
     const int    n_rot    = L->is_swa ? ctx->rope_dim_swa : ctx->rope_dim_full;
     const int    act_rot  = L->is_swa ? ctx->active_rot_swa : ctx->active_rot_full;
+    const int    batch_par_attn = (B > 1 && g4_pool_num_threads(ctx->pool) > 1 &&
+                                   (!L->is_swa || (pos_start + B <= kv_L->kv_cap)));
 
     for (int b = 0; b < B; ++b) {
         const int pos = pos_start + b;
@@ -1178,7 +1477,7 @@ static void g4_run_layer_batch(
         /* K & V norm, RoPE, and KV cache store (only if layer owns KV) */
         if (L->has_kv) {
             float* kb = ctx->k_buf + (size_t)b * kv_dim;
-            float* vb = L->has_v ? (ctx->v_buf + (size_t)b * kv_dim) : (ctx->v_buf + (size_t)b * kv_dim);
+            float* vb = ctx->v_buf + (size_t)b * kv_dim;
             if (!L->has_v) {
                 /* K = V sharing: copy RAW pre-norm, pre-RoPE K into V */
                 memcpy(vb, kb, (size_t)kv_dim * sizeof(float));
@@ -1197,29 +1496,49 @@ static void g4_run_layer_batch(
             }
         }
 
-        /* Attention over kv_L->k_cache / v_cache (scale = 1.0f!) */
-        const int kv_len = L->is_swa ? ((pos + 1 < kv_L->kv_cap) ? (pos + 1) : kv_L->kv_cap) : (pos + 1);
-        g4_attn_task at = {
-            &ctx->k,
-            qb,
-            kv_L->k_cache,
-            kv_L->v_cache,
-            ctx->attn_out_buf + (size_t)b * q_dim,
-            ctx->scores_buf,
-            n_head, n_hkv, head_dim, kv_L->kv_cap, kv_len
-        };
-        if (kv_len > 64 && g4_pool_num_threads(ctx->pool) > 1) {
-            g4_pool_run(ctx->pool, g4_run_attn_task, &at);
-        } else {
-            for (int qh = 0; qh < n_head; ++qh) g4_attn_single_head(&at, qh);
+        if (!batch_par_attn) {
+            /* Single-token or SWA-wrapping attention */
+            const int kv_len = L->is_swa ? ((pos + 1 < kv_L->kv_cap) ? (pos + 1) : kv_L->kv_cap) : (pos + 1);
+            g4_attn_task at;
+            at.k = &ctx->k; at.Q = qb; at.K_cache = kv_L->k_cache; at.V_cache = kv_L->v_cache;
+            at.out = ctx->attn_out_buf + (size_t)b * q_dim; at.scores = ctx->scores_buf;
+            at.n_head = n_head; at.n_head_kv = n_hkv; at.head_dim = head_dim;
+            at.kv_cap = kv_L->kv_cap; at.kv_len = kv_len;
+            at.B = 1; at.pos_start = pos; at.is_swa = L->is_swa; at.next_item = 0;
+            if (kv_len > 64 && g4_pool_num_threads(ctx->pool) > 1) {
+                g4_pool_run(ctx->pool, g4_run_attn_task, &at);
+            } else {
+                for (int qh = 0; qh < n_head; ++qh) g4_attn_single_head(&at, qh);
+            }
         }
+    }
+
+    if (batch_par_attn) {
+        g4_attn_task at;
+        at.k = &ctx->k; at.Q = ctx->q_buf; at.K_cache = kv_L->k_cache; at.V_cache = kv_L->v_cache;
+        at.out = ctx->attn_out_buf; at.scores = ctx->scores_buf;
+        at.n_head = n_head; at.n_head_kv = n_hkv; at.head_dim = head_dim;
+        at.kv_cap = kv_L->kv_cap; at.kv_len = 0;
+        at.B = B; at.pos_start = pos_start; at.is_swa = L->is_swa; at.next_item = 0;
+        g4_pool_run(ctx->pool, g4_run_attn_batch_task, &at);
     }
 
     /* 4. Output projection O = attn_output @ attn_out */
     g4_prepare_x_quant(&ctx->k, g4_is_kquant(L->attn_output.type), g4_is_q80_quant(L->attn_output.type),
                        ctx->attn_out_buf, ctx->q8k_qdim, ctx->q80_tmp, q_dim, B);
     {
-        g4_mm_task task = { &ctx->k, &L->attn_output, ctx->attn_out_buf, ctx->q8k_qdim, ctx->q80_tmp, ctx->o_buf, B, n_embd };
+        int need_t8_q4 = can_t8 && (L->attn_output.type == GEMMA4_TYPE_Q4_K);
+        int need_t8_q6 = can_t8 && (L->attn_output.type == GEMMA4_TYPE_Q6_K);
+        if (need_t8_q4) ctx->k.pack_q8k_tile8(ctx->q8k_qdim, ctx->t8_q4, q_dim / QK_K, B, 1);
+        if (need_t8_q6) ctx->k.pack_q8k_tile8(ctx->q8k_qdim, ctx->t8_q6, q_dim / QK_K, B, 0);
+
+        g4_mm_task task;
+        task.k = &ctx->k; task.W = &L->attn_output;
+        task.X_f32 = ctx->attn_out_buf; task.X_q8k = ctx->q8k_qdim; task.X_q80 = ctx->q80_tmp;
+        task.T8_q4 = need_t8_q4 ? ctx->t8_q4 : NULL;
+        task.T8_q6 = need_t8_q6 ? ctx->t8_q6 : NULL;
+        task.Y = ctx->o_buf; task.B = B; task.y_stride = n_embd;
+        task.chunk = 64; task.next_row = 0;
         g4_pool_run(ctx->pool, g4_run_mm_task, &task);
     }
 
@@ -1243,9 +1562,11 @@ static void g4_run_layer_batch(
     }
 
     /* 7. Fused Gate + Up + GeGLU + Inline Activation Quantization for ffn_down */
-    need_q8k = g4_is_kquant(L->ffn_gate.type) || g4_is_kquant(L->ffn_up.type);
-    need_q80 = g4_is_q80_quant(L->ffn_gate.type) || g4_is_q80_quant(L->ffn_up.type);
-    g4_prepare_x_quant(&ctx->k, need_q8k, need_q80, ctx->u_buf, ctx->q8k_embd, ctx->q80_tmp, n_embd, B);
+    {
+        int need_q8k = g4_is_kquant(L->ffn_gate.type) || g4_is_kquant(L->ffn_up.type);
+        int need_q80 = g4_is_q80_quant(L->ffn_gate.type) || g4_is_q80_quant(L->ffn_up.type);
+        g4_prepare_x_quant(&ctx->k, need_q8k, need_q80, ctx->u_buf, ctx->q8k_embd, ctx->q80_tmp, n_embd, B);
+    }
 
     const int down_q8k = g4_is_kquant(L->ffn_down.type);
     const int down_q80 = g4_is_q80_quant(L->ffn_down.type);
@@ -1253,11 +1574,21 @@ static void g4_run_layer_batch(
     const int can_inline_q80 = down_q80 && ((n_ff % QK8_0) == 0);
 
     {
-        g4_ffn_gu_task task = {
-            &ctx->k, L, ctx->u_buf, ctx->q8k_embd, ctx->q80_tmp,
-            ctx->gate_buf, ctx->up_buf, ctx->q8k_ff, ctx->q80_tmp,
-            B, n_ff, can_inline_q8k, can_inline_q80
-        };
+        int need_t8_q4 = can_t8 && (L->ffn_gate.type == GEMMA4_TYPE_Q4_K || L->ffn_up.type == GEMMA4_TYPE_Q4_K);
+        int need_t8_q6 = can_t8 && (L->ffn_gate.type == GEMMA4_TYPE_Q6_K || L->ffn_up.type == GEMMA4_TYPE_Q6_K);
+        if (need_t8_q4) ctx->k.pack_q8k_tile8(ctx->q8k_embd, ctx->t8_q4, n_embd / QK_K, B, 1);
+        if (need_t8_q6) ctx->k.pack_q8k_tile8(ctx->q8k_embd, ctx->t8_q6, n_embd / QK_K, B, 0);
+
+        g4_ffn_gu_task task;
+        task.k = &ctx->k; task.L = L;
+        task.X_f32 = ctx->u_buf; task.X_q8k = ctx->q8k_embd; task.X_q80 = ctx->q80_tmp;
+        task.T8_q4 = need_t8_q4 ? ctx->t8_q4 : NULL;
+        task.T8_q6 = need_t8_q6 ? ctx->t8_q6 : NULL;
+        task.gate_buf = ctx->gate_buf; task.up_buf = ctx->up_buf;
+        task.out_q8k = ctx->q8k_ff; task.out_q80 = ctx->q80_tmp;
+        task.B = B; task.n_ff = n_ff;
+        task.quant_inline_q8k = can_inline_q8k; task.quant_inline_q80 = can_inline_q80;
+        task.next_row = 0;
         g4_pool_run(ctx->pool, g4_run_ffn_gu_task, &task);
     }
 
@@ -1267,7 +1598,18 @@ static void g4_run_layer_batch(
 
     /* 8. FFN Down: f = ffn_down @ hidden */
     {
-        g4_mm_task task = { &ctx->k, &L->ffn_down, ctx->gate_buf, ctx->q8k_ff, ctx->q80_tmp, ctx->ffn_out_buf, B, n_embd };
+        int need_t8_q4 = can_t8 && (L->ffn_down.type == GEMMA4_TYPE_Q4_K);
+        int need_t8_q6 = can_t8 && (L->ffn_down.type == GEMMA4_TYPE_Q6_K);
+        if (need_t8_q4) ctx->k.pack_q8k_tile8(ctx->q8k_ff, ctx->t8_q4, n_ff / QK_K, B, 1);
+        if (need_t8_q6) ctx->k.pack_q8k_tile8(ctx->q8k_ff, ctx->t8_q6, n_ff / QK_K, B, 0);
+
+        g4_mm_task task;
+        task.k = &ctx->k; task.W = &L->ffn_down;
+        task.X_f32 = ctx->gate_buf; task.X_q8k = ctx->q8k_ff; task.X_q80 = ctx->q80_tmp;
+        task.T8_q4 = need_t8_q4 ? ctx->t8_q4 : NULL;
+        task.T8_q6 = need_t8_q6 ? ctx->t8_q6 : NULL;
+        task.Y = ctx->ffn_out_buf; task.B = B; task.y_stride = n_embd;
+        task.chunk = 64; task.next_row = 0;
         g4_pool_run(ctx->pool, g4_run_mm_task, &task);
     }
 
@@ -1291,22 +1633,30 @@ static void g4_run_layer_batch(
         g4_prepare_x_quant(&ctx->k, g4_is_kquant(L->ple_inp_gate.type), g4_is_q80_quant(L->ple_inp_gate.type),
                            ctx->x_buf, ctx->q8k_embd, ctx->q80_tmp, n_embd, B);
         {
-            g4_mm_task task = { &ctx->k, &L->ple_inp_gate, ctx->x_buf, ctx->q8k_embd, ctx->q80_tmp, ctx->ple_g_buf, B, d_ple };
+            g4_mm_task task;
+            task.k = &ctx->k; task.W = &L->ple_inp_gate;
+            task.X_f32 = ctx->x_buf; task.X_q8k = ctx->q8k_embd; task.X_q80 = ctx->q80_tmp;
+            task.T8_q4 = NULL; task.T8_q6 = NULL;
+            task.Y = ctx->ple_g_buf; task.B = B; task.y_stride = d_ple;
+            task.chunk = 32; task.next_row = 0;
             g4_pool_run(ctx->pool, g4_run_mm_task, &task);
         }
 
         for (int b = 0; b < B; ++b) {
             float* gb = ctx->ple_g_buf + (size_t)b * d_ple;
             const float* pb = ple_for_chunk + (size_t)b * ple_stride + (size_t)il * d_ple;
-            for (int j = 0; j < d_ple; ++j) {
-                gb[j] = g4_gelu_tanh_scalar(gb[j]) * pb[j];
-            }
+            ctx->k.geglu_mul(gb, pb, d_ple);
         }
 
         g4_prepare_x_quant(&ctx->k, g4_is_kquant(L->ple_proj.type), g4_is_q80_quant(L->ple_proj.type),
                            ctx->ple_g_buf, ctx->q8k_embd, ctx->q80_tmp, d_ple, B);
         {
-            g4_mm_task task = { &ctx->k, &L->ple_proj, ctx->ple_g_buf, ctx->q8k_embd, ctx->q80_tmp, ctx->ple_p_buf, B, n_embd };
+            g4_mm_task task;
+            task.k = &ctx->k; task.W = &L->ple_proj;
+            task.X_f32 = ctx->ple_g_buf; task.X_q8k = ctx->q8k_embd; task.X_q80 = ctx->q80_tmp;
+            task.T8_q4 = NULL; task.T8_q6 = NULL;
+            task.Y = ctx->ple_p_buf; task.B = B; task.y_stride = n_embd;
+            task.chunk = 64; task.next_row = 0;
             g4_pool_run(ctx->pool, g4_run_mm_task, &task);
         }
 
@@ -1393,10 +1743,12 @@ static int32_t g4_forward_impl(
                                g4_is_q80_quant(ctx->per_layer_model_proj.type),
                                ctx->x_buf, ctx->q8k_embd, ctx->q80_tmp, n_embd, B);
             {
-                g4_ple_proj_task task = {
-                    ctx, ctx->x_buf, ctx->q8k_embd, ctx->q80_tmp,
-                    ctx->ple_tok_buf, ctx->ple_buf, B
-                };
+                g4_ple_proj_task task;
+                task.ctx = ctx; task.X_f32 = ctx->x_buf;
+                task.X_q8k = ctx->q8k_embd; task.X_q80 = ctx->q80_tmp;
+                task.T8_q4 = NULL; task.T8_q6 = NULL;
+                task.ple_tok = ctx->ple_tok_buf; task.ple_out = ctx->ple_buf;
+                task.B = B; task.next_layer = 0;
                 g4_pool_run(ctx->pool, g4_run_ple_proj_task, &task);
             }
         }
@@ -1441,14 +1793,16 @@ static int32_t g4_forward_impl(
                            ctx->u_buf, ctx->q8k_embd, ctx->q80_tmp, n_embd, 1);
 
         g4_lmhead_task task;
-        task.k           = &ctx->k;
-        task.W           = &ctx->output_weight;
-        task.x_f32       = ctx->u_buf;
-        task.x_q8k       = ctx->q8k_embd;
-        task.x_q80       = ctx->q80_tmp;
-        task.logits      = logits_dst;
-        task.softcap     = ctx->final_logit_softcapping;
-        task.find_argmax = (out_argmax != NULL) ? 1 : 0;
+        task.k            = &ctx->k;
+        task.W            = &ctx->output_weight;
+        task.x_f32        = ctx->u_buf;
+        task.x_q8k        = ctx->q8k_embd;
+        task.x_q80        = ctx->q80_tmp;
+        task.logits       = logits_dst;
+        task.softcap      = ctx->final_logit_softcapping;
+        task.find_argmax  = (out_argmax != NULL) ? 1 : 0;
+        task.skip_softcap = (out_logits == NULL && out_argmax != NULL) ? 1 : 0;
+        task.next_row     = 0;
 
         g4_pool_run(ctx->pool, g4_run_lmhead_task, &task);
 

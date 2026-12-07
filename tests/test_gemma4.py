@@ -764,10 +764,12 @@ class TestSyntheticGemma4(unittest.TestCase):
                 self.assertEqual(n_best, p_best)
 
     def test_native_vs_pure_parity_f32(self) -> None:
-        self._assert_native_matches_pure(self.f32_path, tol=1e-4)
+        # Native backend compresses F32/BF16 PLE matrices to Q8_0 at load time
+        # for bandwidth efficiency (~0.02-0.04 max logit delta, exact argmax).
+        self._assert_native_matches_pure(self.f32_path, tol=0.05)
 
     def test_native_vs_pure_parity_bf16(self) -> None:
-        self._assert_native_matches_pure(self.bf16_path, tol=1e-4)
+        self._assert_native_matches_pure(self.bf16_path, tol=0.05)
 
     def test_high_level_model_generate_and_stream(self) -> None:
         sampling = SamplingParams(temperature=0.0)

@@ -460,6 +460,26 @@ static void matvec_q8_0_scalar(const void* G4_RESTRICT W, const g4_block_q8_0* G
     }
 }
 
+static void matmat_q8_0_scalar(const void* G4_RESTRICT W, const g4_block_q8_0* G4_RESTRICT X, float* G4_RESTRICT Y, int k, int r0, int r1, int B, int x_blk_stride, int y_stride) {
+    const int nb = k / QK8_0;
+    const g4_block_q8_0* rows = (const g4_block_q8_0*)W;
+    for (int r = r0; r < r1; ++r) {
+        const g4_block_q8_0* wr = rows + (size_t)r * nb;
+        for (int b = 0; b < B; ++b) {
+            const g4_block_q8_0* xb = X + (size_t)b * x_blk_stride;
+            float sumf = 0.0f;
+            for (int i = 0; i < nb; ++i) {
+                int sumi = 0;
+                for (int j = 0; j < QK8_0; ++j) {
+                    sumi += (int)wr[i].qs[j] * (int)xb[i].qs[j];
+                }
+                sumf += (float)sumi * g4_fp16_to_fp32(wr[i].d) * g4_fp16_to_fp32(xb[i].d);
+            }
+            Y[(size_t)b * y_stride + r] = sumf;
+        }
+    }
+}
+
 static void matvec_f32_scalar(const void* G4_RESTRICT W, const float* G4_RESTRICT x, float* G4_RESTRICT y, int k, int r0, int r1) {
     const float* rows = (const float*)W;
     for (int r = r0; r < r1; ++r) {
@@ -526,6 +546,19 @@ static void vec_scale_scalar(float* G4_RESTRICT dst, const float* G4_RESTRICT sr
     for (int i = 0; i < n; ++i) dst[i] = src[i] * s;
 }
 
+static void geglu_mul_scalar(float* G4_RESTRICT dst_gate, const float* G4_RESTRICT up, int n) {
+    for (int i = 0; i < n; ++i) {
+        dst_gate[i] = g4_gelu_tanh_scalar(dst_gate[i]) * up[i];
+    }
+}
+
+static void softcap_tanh_scalar(float* G4_RESTRICT x, int n, float cap) {
+    const float inv_cap = 1.0f / cap;
+    for (int i = 0; i < n; ++i) {
+        x[i] = cap * tanhf(x[i] * inv_cap);
+    }
+}
+
 void g4_init_kernels_scalar(gemma4_kernels* k) {
     k->name          = "SCALAR";
     k->quantize_q8_K = quantize_q8_K_scalar;
@@ -540,11 +573,17 @@ void g4_init_kernels_scalar(gemma4_kernels* k) {
     k->matvec_f16    = matvec_f16_scalar;
     k->matmat_q4_K   = matmat_q4_K_scalar;
     k->matmat_q5_K   = matmat_q5_K_scalar;
-    k->matmat_q6_K   = matmat_q6_K_scalar;
+    k->matmat_q6_K    = matmat_q6_K_scalar;
+    k->matmat_q8_0    = matmat_q8_0_scalar;
+    k->pack_q8k_tile8 = NULL;
+    k->matmat_q4_K_t8 = NULL;
+    k->matmat_q6_K_t8 = NULL;
     k->rmsnorm       = rmsnorm_scalar;
     k->rmsnorm_now   = rmsnorm_now_scalar;
     k->dot_f32       = dot_f32_scalar;
     k->axpy_f32      = axpy_f32_scalar;
     k->vec_add       = vec_add_scalar;
     k->vec_scale     = vec_scale_scalar;
+    k->geglu_mul     = geglu_mul_scalar;
+    k->softcap_tanh  = softcap_tanh_scalar;
 }

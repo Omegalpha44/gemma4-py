@@ -19,7 +19,7 @@ void g4_aligned_free(void* ptr) {
     if (ptr) _aligned_free(ptr);
 }
 
-#define G4_SPIN_ITERS 8000
+#define G4_SPIN_ITERS 32000
 
 typedef struct g4_worker_arg {
     g4_pool* pool;
@@ -212,7 +212,7 @@ void g4_aligned_free(void* ptr) {
     free(ptr);
 }
 
-#define G4_SPIN_ITERS 8000
+#define G4_SPIN_ITERS 32000
 
 typedef struct g4_worker_arg {
     g4_pool* pool;

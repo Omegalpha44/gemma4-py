@@ -68,6 +68,19 @@ typedef struct {
 
 #pragma pack(pop)
 
+/* Pre-packed 8-token Q8_K tile for zero-spill 512-bit Q4_K / Q6_K prefill GEMM */
+typedef struct {
+    G4_ALIGN(64) int8_t  q0[8][64];  /* Q4_K: lo0 (0..31|64..95),   Q6_K: qs[0..63]   */
+    G4_ALIGN(64) int8_t  q1[8][64];  /* Q4_K: hi0 (32..63|96..127), Q6_K: qs[64..127] */
+    G4_ALIGN(64) int8_t  q2[8][64];  /* Q4_K: lo1 (128..159|192..223), Q6_K: qs[128..191] */
+    G4_ALIGN(64) int8_t  q3[8][64];  /* Q4_K: hi1 (160..191|224..255), Q6_K: qs[192..255] */
+    G4_ALIGN(64) int16_t q8s[64];    /* Q4_K: 8 tokens x 8 pairwise bsums (2 ZMMs) */
+    G4_ALIGN(64) float   yd4[32];    /* Q4_K: {d0x4,d1x4,d2x4,d3x4} & {d4x4..d7x4} (2 ZMMs) */
+    G4_ALIGN(64) int16_t bsums[8][16]; /* Q6_K: 8 tokens x 16 bsums */
+    G4_ALIGN(64) float   d[8];
+    uint8_t _pad[32];
+} g4_q8k_tile8;
+
 /* Compile-time size checks */
 typedef char g4_check_q4_0[sizeof(g4_block_q4_0) == 18 ? 1 : -1];
 typedef char g4_check_q8_0[sizeof(g4_block_q8_0) == 34 ? 1 : -1];
@@ -185,12 +198,48 @@ typedef void (*g4_matmat_q8k_fn)(
     int y_stride
 );
 
+typedef void (*g4_matmat_q80_fn)(
+    const void* G4_RESTRICT W,
+    const g4_block_q8_0* G4_RESTRICT X,
+    float* G4_RESTRICT Y,
+    int k,
+    int r0,
+    int r1,
+    int B,
+    int x_blk_stride,
+    int y_stride
+);
+
+/* High-throughput pre-packed 8-token VNNI/BW GEMM for prefill (B >= 8).
+ * tiles layout: tiles[(b0 / 8) * nb + i] for b0 = 0, 8, ... < (B & ~7)
+ */
+typedef void (*g4_pack_q8k_tile8_fn)(
+    const g4_block_q8_K* G4_RESTRICT X,
+    g4_q8k_tile8* G4_RESTRICT tiles,
+    int nb,
+    int B,
+    int for_q4k /* 1 = Q4_K permuted layout, 0 = Q6_K linear layout */
+);
+
+typedef void (*g4_matmat_q8k_t8_fn)(
+    const void* G4_RESTRICT W,
+    const g4_q8k_tile8* G4_RESTRICT tiles,
+    float* G4_RESTRICT Y,
+    int k,
+    int r0,
+    int r1,
+    int n_tiles,
+    int y_stride
+);
+
 typedef void (*g4_rmsnorm_fn)(float* G4_RESTRICT dst, const float* G4_RESTRICT src, const float* G4_RESTRICT w, int n, float eps);
 typedef void (*g4_rmsnorm_now_fn)(float* G4_RESTRICT dst, const float* G4_RESTRICT src, int n, float eps);
 typedef float (*g4_dot_f32_fn)(const float* G4_RESTRICT a, const float* G4_RESTRICT b, int n);
 typedef void (*g4_axpy_f32_fn)(float* G4_RESTRICT y, const float* G4_RESTRICT x, float a, int n);
 typedef void (*g4_vec_add_fn)(float* G4_RESTRICT dst, const float* G4_RESTRICT a, const float* G4_RESTRICT b, int n);
 typedef void (*g4_vec_scale_fn)(float* G4_RESTRICT dst, const float* G4_RESTRICT src, float s, int n);
+typedef void (*g4_geglu_mul_fn)(float* G4_RESTRICT dst_gate, const float* G4_RESTRICT up, int n);
+typedef void (*g4_softcap_tanh_fn)(float* G4_RESTRICT x, int n, float cap);
 
 typedef struct gemma4_kernels {
     const char* name;
@@ -207,9 +256,13 @@ typedef struct gemma4_kernels {
     g4_matvec_f32_in_fn matvec_bf16;
     g4_matvec_f32_in_fn matvec_f16;
 
-    g4_matmat_q8k_fn    matmat_q4_K;
-    g4_matmat_q8k_fn    matmat_q5_K;
-    g4_matmat_q8k_fn    matmat_q6_K;
+    g4_matmat_q8k_fn     matmat_q4_K;
+    g4_matmat_q8k_fn     matmat_q5_K;
+    g4_matmat_q8k_fn     matmat_q6_K;
+    g4_matmat_q80_fn     matmat_q8_0;
+    g4_pack_q8k_tile8_fn pack_q8k_tile8;
+    g4_matmat_q8k_t8_fn  matmat_q4_K_t8;
+    g4_matmat_q8k_t8_fn  matmat_q6_K_t8;
 
     g4_rmsnorm_fn       rmsnorm;
     g4_rmsnorm_now_fn   rmsnorm_now;
@@ -217,11 +270,14 @@ typedef struct gemma4_kernels {
     g4_axpy_f32_fn      axpy_f32;
     g4_vec_add_fn       vec_add;
     g4_vec_scale_fn     vec_scale;
+    g4_geglu_mul_fn     geglu_mul;
+    g4_softcap_tanh_fn  softcap_tanh;
 } gemma4_kernels;
 
 /* Kernel table initializers (each in its own /arch-isolated TU) */
 void g4_init_kernels_scalar(gemma4_kernels* k);
 void g4_init_kernels_avx2(gemma4_kernels* k);
+void g4_init_kernels_avx2_vnni(gemma4_kernels* k);
 void g4_init_kernels_avx512(gemma4_kernels* k, int has_vnni);
 
 /* Universal row dequantization (used for embeddings & 1D weight conversion) */
